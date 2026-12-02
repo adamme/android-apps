@@ -10,7 +10,7 @@ An Android Jetpack Compose app for rating weekly **HelloFresh** and **YellowPicn
   - **HelloFresh:** Pulls recipe photos from the linked recipe URL (or search fallback) and includes a **View Recipe** button.
   - **YellowPicnic:** Uses the exact YellowPicnic product photo URL hyperlinked in Column B, falling back to Gemini image generation when an older meal has no photo URL.
 - **Automated Weekly Sync (Apps Script):**
-  - `HelloFresh Sync.js`: Uses a rotating OAuth refresh token (`HELLOFRESH_REFRESH_TOKEN`) to fetch the upcoming `RUNNING` delivery's selected meals and add-ons/sides/desserts and insert new entries with recipe links at the top of the `HelloFresh` tab.
+  - `HelloFresh Sync.js`: Uses a rotating OAuth refresh token (`HELLOFRESH_REFRESH_TOKEN`) to fetch up to the next 4 upcoming `RUNNING` deliveries' selected meals and add-ons/sides/desserts, inserts new entries with recipe links at the top of the `HelloFresh` tab, and attaches a temporary delivery-week cell note on Column B (displayed as a week badge in the app and automatically cleared once the meal is rated).
   - `YellowPicnic Sync.js`: Logs into YellowPicnic to fetch the upcoming delivery's selected meals and image URLs and inserts new entries with photo hyperlinks at the top of the `YellowPicnic` tab.
 - **Foreground Auto-Sync & Pull-to-Refresh:** Automatically stays in sync with changes made directly in the Google Sheet while the app is open.
 

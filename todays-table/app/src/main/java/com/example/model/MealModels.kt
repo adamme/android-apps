@@ -14,7 +14,8 @@ data class UnratedMeal(
     val rowNumber: Int,
     val meal: String,
     val recipeUrl: String? = null,
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val deliveryWeek: String? = null
 ) {
     val uniqueId: String
         get() = "${tab}_${rowNumber}_${meal.hashCode()}"

@@ -64,6 +64,7 @@ function doGet(e) {
     // Read Columns A through E (5 columns: Date, Meal, Anissa, Adamme, Average)
     const values = sheet.getRange(2, 1, maxRows, 5).getDisplayValues();
     const richText = sheet.getRange(2, 2, maxRows, 1).getRichTextValues();
+    const cellNotes = sheet.getRange(2, 2, maxRows, 1).getNotes();
 
     for (let i = 0; i < values.length; i++) {
       const row = values[i];
@@ -76,6 +77,11 @@ function doGet(e) {
       }
 
       const linkUrl = richText[i][0] ? richText[i][0].getLinkUrl() : null;
+      const rawCellNote = cellNotes[i][0] ? String(cellNotes[i][0]).trim() : "";
+      const deliveryWeek =
+        tabName === "HelloFresh" && rawCellNote
+          ? formatDeliveryWeekLabel(rawCellNote)
+          : null;
       const isDirectImageLink =
         Boolean(linkUrl) &&
         (/\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(linkUrl) ||
@@ -90,6 +96,7 @@ function doGet(e) {
         meal: mealName,
         recipeUrl: isDirectImageLink ? null : (linkUrl || null),
         imageUrl: imageUrl,
+        deliveryWeek: deliveryWeek,
         average: ""
       });
     }
@@ -98,7 +105,26 @@ function doGet(e) {
   return jsonResponse({ meals: allUnratedMeals });
 }
 
-// POST: Writes Date (Col A), Anissa (Col C), Adamme (Col D), optional Notes, & moves row below unrated
+function formatDeliveryWeekLabel(rawNote) {
+  if (!rawNote) return null;
+  const firstLine = String(rawNote).split(/\r?\n/)[0].trim();
+  if (!firstLine) return null;
+  const isoMatch = firstLine.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const monthIdx = Number(isoMatch[2]) - 1;
+    const day = Number(isoMatch[3]);
+    if (monthIdx >= 0 && monthIdx <= 11 && day) {
+      return "Week of " + months[monthIdx] + " " + day;
+    }
+  }
+  return firstLine
+    .replace(/^(?:delivery\s*week|delivery)\s*:\s*/i, "Week of ")
+    .replace(/,\s*\d{4}$/, "")
+    .trim() || null;
+}
+
+// POST: Writes Date (Col A), Anissa (Col C), Adamme (Col D), optional Notes, clears temp notes, & moves row below unrated
 // Does NOT write to Column E (Average) — Average is calculated by the formula in the sheet.
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -136,6 +162,9 @@ function doPost(e) {
       const notesCol = findNotesColumn(sheet);
       sheet.getRange(targetRow, notesCol).setValue(notesStr);
     }
+
+    // Clear temporary delivery week cell note so no residual week data remains after rating
+    sheet.getRange(targetRow, 1, 1, 2).clearNote();
 
     // 2. Move newly rated row right below the remaining unrated rows in this tab
     const lastUnratedRow = findLastUnratedRow(sheet, targetRow);

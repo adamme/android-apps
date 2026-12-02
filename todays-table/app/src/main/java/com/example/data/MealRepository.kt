@@ -162,6 +162,7 @@ class MealRepository(private val context: Context) {
                 val isYellowPicnic = tab.replace(" ", "").equals("YellowPicnic", ignoreCase = true)
                 val rawImageUrl = obj.optString("imageUrl", "").trim().takeIf { it.isNotBlank() }
                 val rawRecipeUrl = obj.optString("recipeUrl", "").trim().takeIf { it.isNotBlank() }
+                val deliveryWeek = obj.optString("deliveryWeek", "").trim().takeIf { it.isNotBlank() }
                 val resolvedImageUrl = if (isYellowPicnic) {
                     rawImageUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
                         ?: rawRecipeUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
@@ -174,7 +175,8 @@ class MealRepository(private val context: Context) {
                         rowNumber = obj.optInt("rowNumber", i + 2),
                         meal = mealName,
                         recipeUrl = rawRecipeUrl?.takeUnless { isYellowPicnic && isYellowPicnicProductImageUrl(it) },
-                        imageUrl = resolvedImageUrl
+                        imageUrl = resolvedImageUrl,
+                        deliveryWeek = deliveryWeek
                     )
                 )
             }
@@ -200,6 +202,7 @@ class MealRepository(private val context: Context) {
                                 meal.imageUrl.orEmpty()
                             }
                         )
+                        put("deliveryWeek", meal.deliveryWeek.orEmpty())
                     }
                 )
             }
@@ -745,6 +748,8 @@ class MealRepository(private val context: Context) {
                 .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
             val rawImageUrl = item.optString("imageUrl", "").trim()
                 .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            val deliveryWeek = item.optString("deliveryWeek", "").trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
 
             val imageUrl = if (isYellowPicnic) {
                 rawImageUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
@@ -760,7 +765,8 @@ class MealRepository(private val context: Context) {
                     rowNumber = rowNumber,
                     meal = mealName,
                     recipeUrl = recipeUrl,
-                    imageUrl = imageUrl
+                    imageUrl = imageUrl,
+                    deliveryWeek = deliveryWeek
                 )
             )
         }

@@ -156,7 +156,16 @@ fun RatingPromptSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ServiceBadge(tab = meal.tab)
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ServiceBadge(tab = meal.tab)
+                        if (!meal.deliveryWeek.isNullOrBlank()) {
+                            DeliveryWeekBadge(deliveryWeek = meal.deliveryWeek)
+                        }
+                    }
 
                     if (!meal.recipeUrl.isNullOrBlank()) {
                         OutlinedButton(
