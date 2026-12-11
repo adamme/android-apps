@@ -160,8 +160,8 @@ function syncYellowPicnicUpcomingMeals() {
 
 function fetchYellowPicnicUpcomingMeals() {
   const scriptProps = PropertiesService.getScriptProperties();
-  const username = scriptProps.getProperty("YELLOW_PICNIC_USERNAME");
-  const password = scriptProps.getProperty("YELLOW_PICNIC_PASSWORD");
+  let username = (scriptProps.getProperty("YELLOW_PICNIC_USERNAME") || "").trim();
+  let password = (scriptProps.getProperty("YELLOW_PICNIC_PASSWORD") || "").trim();
   if (!username || !password) {
     throw new Error("Missing YELLOW_PICNIC_USERNAME or YELLOW_PICNIC_PASSWORD in Script Properties.");
   }
@@ -234,12 +234,139 @@ function fetchYellowPicnicUpcomingMeals() {
         "Referer": YELLOW_PICNIC_ACCOUNT_URL
       }
     });
+    mergeSetCookies(cookieJar, authGetResp.getAllHeaders());
     accountHtml = authGetResp.getContentText();
   } else {
     accountHtml = postResp.getContentText();
   }
 
-  return parseYellowPicnicNextDeliveryMeals(accountHtml);
+  // Fail loudly if WooCommerce returned a login error or kept us on the login page
+  if (/name=["']woocommerce-login-nonce["']/i.test(accountHtml)) {
+    const errMatch = accountHtml.match(
+      /<ul[^>]*class=["'][^"']*woocommerce-error[^"']*["'][^>]*>([\s\S]*?)<\/ul>/i
+    );
+    const errText = errMatch
+      ? decodeHtmlEntities(errMatch[1].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim()
+      : "Unknown login error (still on login form).";
+    throw new Error("YellowPicnic login failed: " + errText);
+  }
+
+  // Build an image map from all meal cards currently rendered on /account/ (selected meals or weekly menu)
+  const accountImageMap = extractYellowPicnicImageMap(accountHtml);
+
+  const combinedMeals = [];
+  const seenNames = new Set();
+
+  function addMealIfUnique(name, imageUrl) {
+    const cleanName = (name || "").replace(/\s+/g, " ").trim();
+    const norm = normalizeMealName(cleanName);
+    if (!norm || seenNames.has(norm)) return;
+    seenNames.add(norm);
+    combinedMeals.push({
+      name: cleanName,
+      imageUrl: imageUrl || accountImageMap[norm] || null
+    });
+  }
+
+  // 4a. Check the latest locked-in Recent Order (/account/view-order/<id>/)
+  const latestOrderMeals = fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar);
+  for (const mealName of latestOrderMeals) {
+    addMealIfUnique(mealName, null);
+  }
+
+  // 4b. Also check Next Delivery carousel ONLY if it shows user-selected meals (not the 20-item unselected menu)
+  const selectedDeliveryMeals = parseYellowPicnicNextDeliveryMeals(accountHtml);
+  for (const item of selectedDeliveryMeals) {
+    addMealIfUnique(item.name, item.imageUrl);
+  }
+
+  return combinedMeals;
+}
+
+function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar) {
+  if (!accountHtml) return [];
+  const ordersSectionMatch = accountHtml.match(
+    /<section[^>]*class=["'][^"']*ycwc-panel--orders[^"']*["'][^>]*>([\s\S]*?)<\/section>/i
+  );
+  const searchHtml = ordersSectionMatch ? ordersSectionMatch[1] : accountHtml;
+  const orderLinkMatch = searchHtml.match(/href=["'](https?:\/\/yellowpicnic\.com\/account\/view-order\/\d+\/?)["']/i);
+  if (!orderLinkMatch || !orderLinkMatch[1]) {
+    return [];
+  }
+
+  const orderUrl = orderLinkMatch[1];
+  const orderResp = UrlFetchApp.fetch(orderUrl, {
+    method: "get",
+    followRedirects: true,
+    muteHttpExceptions: true,
+    headers: {
+      "User-Agent": BROWSER_USER_AGENT,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Cookie": formatCookieHeader(cookieJar),
+      "Referer": YELLOW_PICNIC_ACCOUNT_URL
+    }
+  });
+  if (orderResp.getResponseCode() !== 200) {
+    Logger.log("Warning: failed to fetch latest YellowPicnic order " + orderUrl + " (HTTP " + orderResp.getResponseCode() + ")");
+    return [];
+  }
+
+  const orderHtml = orderResp.getContentText();
+  const meals = [];
+  const labelRegex = /<span[^>]*class=["'][^"']*ycwc-order-item-label[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
+  let m;
+  while ((m = labelRegex.exec(orderHtml)) !== null) {
+    const rawText = m[1].replace(/<[^>]+>/g, "");
+    const decoded = decodeHtmlEntities(rawText)
+      .replace(/\s+x\s+\d+\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (decoded) {
+      meals.push(decoded);
+    }
+  }
+  Logger.log("Parsed " + meals.length + " meal(s) from latest YellowPicnic order (" + orderUrl + "): " + JSON.stringify(meals));
+  return meals;
+}
+
+function extractYellowPicnicImageMap(html) {
+  const map = {};
+  if (!html) return map;
+  const cardRegex = /<li[^>]*class=["'][^"']*ycwc-meals__card[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+  let cardMatch;
+  while ((cardMatch = cardRegex.exec(html)) !== null) {
+    const cardHtml = cardMatch[1];
+    const nameMatch = cardHtml.match(
+      /<span[^>]*class=["'][^"']*ycwc-meals__name[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
+    );
+    if (!nameMatch) continue;
+    const decodedName = decodeHtmlEntities(nameMatch[1].replace(/<[^>]+>/g, ""))
+      .replace(/\s+/g, " ")
+      .trim();
+    const norm = normalizeMealName(decodedName);
+    if (!norm || map[norm]) continue;
+
+    const imageUrl = extractCardImageUrl(cardHtml);
+    if (imageUrl) {
+      map[norm] = imageUrl;
+    }
+  }
+  return map;
+}
+
+function extractCardImageUrl(cardHtml) {
+  const dataSrcMatch = cardHtml.match(/<img[^>]+data-src=["'](https?:\/\/[^"']+)["']/i);
+  if (dataSrcMatch && dataSrcMatch[1]) {
+    return decodeHtmlEntities(dataSrcMatch[1]).trim();
+  }
+  const srcMatches = cardHtml.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi);
+  if (srcMatches && srcMatches.length > 0) {
+    const urlMatch = srcMatches[0].match(/src=["'](https?:\/\/[^"']+)["']/i);
+    if (urlMatch && urlMatch[1]) {
+      return decodeHtmlEntities(urlMatch[1]).trim();
+    }
+  }
+  return null;
 }
 
 function parseYellowPicnicNextDeliveryMeals(accountHtml) {
@@ -248,7 +375,19 @@ function parseYellowPicnicNextDeliveryMeals(accountHtml) {
   const deliverySectionMatch = accountHtml.match(
     /<section[^>]*class=["'][^"']*ycwc-card--delivery[^"']*["'][^>]*>([\s\S]*?)<\/section>/i
   );
-  const targetHtml = deliverySectionMatch ? deliverySectionMatch[1] : accountHtml;
+  if (!deliverySectionMatch) return [];
+  const targetHtml = deliverySectionMatch[1];
+
+  // When a delivery is locked in and the next week hasn't been customized yet,
+  // YellowPicnic renders the full 20-item unselected menu ("Choose this week's meals" / aria-label="This week's menu").
+  // Skip scraping the delivery carousel in that state so we don't insert all 20 unselected menu items.
+  if (
+    /ycwc-choose-head/i.test(targetHtml) ||
+    /aria-label=["']This week['’]s menu["']/i.test(targetHtml)
+  ) {
+    Logger.log("Next Delivery carousel is currently showing the full unselected menu; skipping carousel cards.");
+    return [];
+  }
 
   const meals = [];
   const cardRegex = /<li[^>]*class=["'][^"']*ycwc-meals__card[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
@@ -264,37 +403,10 @@ function parseYellowPicnicNextDeliveryMeals(accountHtml) {
     const decodedName = decodeHtmlEntities(rawText).replace(/\s+/g, " ").trim();
     if (!decodedName) continue;
 
-    let imageUrl = null;
-    const dataSrcMatch = cardHtml.match(/<img[^>]+data-src=["'](https?:\/\/[^"']+)["']/i);
-    if (dataSrcMatch && dataSrcMatch[1]) {
-      imageUrl = decodeHtmlEntities(dataSrcMatch[1]).trim();
-    } else {
-      const srcMatches = cardHtml.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi);
-      if (srcMatches && srcMatches.length > 0) {
-        const urlMatch = srcMatches[0].match(/src=["'](https?:\/\/[^"']+)["']/i);
-        if (urlMatch && urlMatch[1]) {
-          imageUrl = decodeHtmlEntities(urlMatch[1]).trim();
-        }
-      }
-    }
-
     meals.push({
       name: decodedName,
-      imageUrl: imageUrl
+      imageUrl: extractCardImageUrl(cardHtml)
     });
-  }
-
-  // Fallback if card wrapper structure changes
-  if (meals.length === 0) {
-    const nameRegex = /<span[^>]*class=["'][^"']*ycwc-meals__name[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
-    let match;
-    while ((match = nameRegex.exec(targetHtml)) !== null) {
-      const rawText = match[1].replace(/<[^>]+>/g, "");
-      const decoded = decodeHtmlEntities(rawText).replace(/\s+/g, " ").trim();
-      if (decoded) {
-        meals.push({ name: decoded, imageUrl: null });
-      }
-    }
   }
 
   return meals;
@@ -341,12 +453,22 @@ function mergeSetCookies(cookieJar, allHeaders) {
   if (!setCookieHeader) return;
   const rawList = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
   for (const cookieStr of rawList) {
-    const firstPair = String(cookieStr).split(";")[0].trim();
+    const raw = String(cookieStr);
+    // Skip deletion/expired cookies and admin-only path cookies
+    if (/;\s*max-age\s*=\s*0(?:;|$)/i.test(raw)) continue;
+    const pathMatch = raw.match(/;\s*path\s*=\s*([^;]+)/i);
+    if (pathMatch) {
+      const cookiePath = pathMatch[1].trim();
+      if (cookiePath.indexOf("/wp-admin") === 0 || cookiePath.indexOf("/wp-content") === 0) {
+        continue;
+      }
+    }
+    const firstPair = raw.split(";")[0].trim();
     const eqIdx = firstPair.indexOf("=");
     if (eqIdx > 0) {
       const name = firstPair.substring(0, eqIdx).trim();
       const value = firstPair.substring(eqIdx + 1).trim();
-      if (value && value !== "deleted") {
+      if (value && value !== "deleted" && value !== "%20") {
         cookieJar[name] = value;
       }
     }
