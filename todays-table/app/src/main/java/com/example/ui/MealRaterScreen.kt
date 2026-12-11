@@ -104,7 +104,6 @@ fun MealRaterScreen(
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val webAppUrl by viewModel.webAppUrl.collectAsStateWithLifecycle()
     val googleSheetUrl by viewModel.googleSheetUrl.collectAsStateWithLifecycle()
-    val geminiApiKey by viewModel.geminiApiKey.collectAsStateWithLifecycle()
     val appsScriptOmitsColumnE by viewModel.appsScriptOmitsColumnE.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
 
@@ -139,10 +138,9 @@ fun MealRaterScreen(
         WebAppSettingsSheet(
             currentWebAppUrl = webAppUrl,
             currentGoogleSheetUrl = googleSheetUrl,
-            currentGeminiApiKey = geminiApiKey,
             onDismiss = { showSettingsSheet = false },
-            onSaveUrls = { updatedWebApp, updatedSheet, updatedGeminiKey ->
-                viewModel.updateUrls(updatedWebApp, updatedSheet, updatedGeminiKey)
+            onSaveUrls = { updatedWebApp, updatedSheet ->
+                viewModel.updateUrls(updatedWebApp, updatedSheet)
                 showSettingsSheet = false
             },
             onResetDefault = {
@@ -700,16 +698,14 @@ private fun ErrorStateView(
 private fun WebAppSettingsSheet(
     currentWebAppUrl: String,
     currentGoogleSheetUrl: String,
-    currentGeminiApiKey: String,
     onDismiss: () -> Unit,
-    onSaveUrls: (webAppUrl: String, googleSheetUrl: String, geminiApiKey: String) -> Unit,
+    onSaveUrls: (webAppUrl: String, googleSheetUrl: String) -> Unit,
     onResetDefault: () -> Unit
 ) {
     BackHandler { onDismiss() }
 
     var webAppUrlText by rememberSaveable(currentWebAppUrl) { mutableStateOf(currentWebAppUrl) }
     var sheetUrlText by rememberSaveable(currentGoogleSheetUrl) { mutableStateOf(currentGoogleSheetUrl) }
-    var geminiApiKeyText by rememberSaveable(currentGeminiApiKey) { mutableStateOf(currentGeminiApiKey) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -727,21 +723,9 @@ private fun WebAppSettingsSheet(
                 style = MaterialTheme.typography.headlineSmall
             )
             Text(
-                text = "Configure your Google Sheet, Apps Script Web App URL, and Gemini API key (used to generate AI food photos for YellowPicnic meals).",
+                text = "Configure your Google Sheet and Apps Script Web App URL.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            OutlinedTextField(
-                value = geminiApiKeyText,
-                onValueChange = { geminiApiKeyText = it },
-                label = { Text("Gemini API Key (for YellowPicnic AI Food Photos)") },
-                placeholder = { Text("AIzaSy...") },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("gemini_api_key_input")
             )
 
             OutlinedTextField(
@@ -780,7 +764,7 @@ private fun WebAppSettingsSheet(
                     Text(stringResource(R.string.settings_reset))
                 }
                 Button(
-                    onClick = { onSaveUrls(webAppUrlText, sheetUrlText, geminiApiKeyText) },
+                    onClick = { onSaveUrls(webAppUrlText, sheetUrlText) },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("save_url_button")

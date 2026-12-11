@@ -32,7 +32,6 @@ android {
         targetSdk = 35
         versionCode = 2
         versionName = "1.1"
-        buildConfigField("String", "GEMINI_API_KEY", "\"${resolveLocalConfig("GEMINI_API_KEY")}\"")
         buildConfigField(
             "String",
             "DEFAULT_WEB_APP_URL",

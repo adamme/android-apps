@@ -1,6 +1,5 @@
 package com.example.model
 
-import android.graphics.Bitmap
 import java.security.MessageDigest
 import java.util.Calendar
 import java.util.Locale
@@ -118,7 +117,6 @@ sealed interface MealImageState {
     data object GenericPlated : MealImageState
     data object SearchingOnline : MealImageState
     data class OnlineImage(val url: String) : MealImageState
-    data class AiGenerated(val bitmap: Bitmap) : MealImageState
 }
 
 sealed interface MealsUiState {

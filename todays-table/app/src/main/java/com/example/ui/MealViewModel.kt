@@ -1,6 +1,5 @@
 package com.example.ui
 
-import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -25,9 +24,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeout
 
 private const val TAG = "MealViewModel"
 
@@ -35,16 +31,11 @@ class MealViewModel(
     private val repository: MealRepository
 ) : ViewModel() {
 
-    private val aiGenSemaphore = Semaphore(1)
-
     private val _webAppUrl = MutableStateFlow(repository.getSavedWebAppUrl())
     val webAppUrl: StateFlow<String> = _webAppUrl.asStateFlow()
 
     private val _googleSheetUrl = MutableStateFlow(repository.getSavedGoogleSheetUrl())
     val googleSheetUrl: StateFlow<String> = _googleSheetUrl.asStateFlow()
-
-    private val _geminiApiKey = MutableStateFlow(repository.getSavedGeminiApiKey())
-    val geminiApiKey: StateFlow<String> = _geminiApiKey.asStateFlow()
 
     private val _appsScriptOmitsColumnE = MutableStateFlow(false)
     val appsScriptOmitsColumnE: StateFlow<Boolean> = _appsScriptOmitsColumnE.asStateFlow()
@@ -183,21 +174,16 @@ class MealViewModel(
 
     fun updateUrls(
         newWebAppUrl: String,
-        newGoogleSheetUrl: String,
-        newGeminiApiKey: String = _geminiApiKey.value
+        newGoogleSheetUrl: String
     ) {
         val cleanedWebApp = newWebAppUrl.trim().ifBlank { MealRepository.DEFAULT_WEB_APP_URL }
         val cleanedSheet = newGoogleSheetUrl.trim()
-        val cleanedKey = newGeminiApiKey.trim()
         repository.saveGoogleSheetUrl(cleanedSheet)
         repository.saveWebAppUrl(cleanedWebApp)
-        repository.saveGeminiApiKey(cleanedKey)
         _webAppUrl.value = repository.getSavedWebAppUrl()
         _googleSheetUrl.value = repository.getSavedGoogleSheetUrl()
-        _geminiApiKey.value = repository.getSavedGeminiApiKey()
-        // Clear non-AI image states so YellowPicnic meals generate images with the new key
         _imageStates.update { current ->
-            current.filterValues { it is MealImageState.AiGenerated || it is MealImageState.OnlineImage }
+            current.filterValues { it is MealImageState.OnlineImage }
         }
         loadUnratedMeals(showLoadingSpinner = true)
     }
@@ -264,12 +250,7 @@ class MealViewModel(
                 }
 
                 if (meal.isYellowPicnic) {
-                    val hasLocalKey = repository.getSavedGeminiApiKey().isNotBlank()
-                    updateImageState(
-                        key,
-                        if (hasLocalKey) MealImageState.SearchingOnline else MealImageState.GenericPlated
-                    )
-                    generateYellowPicnicMealImage(meal)
+                    updateImageState(key, MealImageState.GenericPlated)
                 } else {
                     updateImageState(key, MealImageState.SearchingOnline)
                     val resolved = repository.resolveHelloFreshImage(meal)
@@ -282,46 +263,6 @@ class MealViewModel(
                 updateImageState(key, MealImageState.GenericPlated)
             }
         }
-    }
-
-    private suspend fun generateYellowPicnicMealImage(meal: UnratedMeal) {
-        val key = meal.imageCacheKey
-        val prompt = buildPlatedFoodPrompt(meal)
-
-        aiGenSemaphore.withPermit {
-            // Check disk cache again in case it was generated while waiting for the semaphore
-            val alreadyCached = repository.getCachedAiBitmap(meal)
-            if (alreadyCached != null) {
-                updateImageState(key, MealImageState.AiGenerated(alreadyCached))
-                return@withPermit
-            }
-
-            // 1. Try local GEMINI_API_KEY via direct REST API first
-            val localApiKeyBitmap = runCatching {
-                withTimeout(45_000L) {
-                    repository.generatePlatedImageWithLocalApiKey(prompt)
-                }
-            }.getOrNull()
-
-            if (localApiKeyBitmap != null) {
-                repository.saveAiBitmapToCache(meal, localApiKeyBitmap)
-                updateImageState(key, MealImageState.AiGenerated(localApiKeyBitmap))
-                delay(1_200L)
-                return@withPermit
-            }
-
-            // Keep clean fallback dish photo if AI image could not be generated
-            val fallbackPhoto = runCatching { repository.resolveYellowPicnicFallbackImage(meal) }
-                .getOrDefault(MealImageState.GenericPlated)
-            updateImageState(key, fallbackPhoto)
-        }
-    }
-
-    private fun buildPlatedFoodPrompt(meal: UnratedMeal): String {
-        return "Overhead food photography of a single clean ceramic dinner plate containing " +
-            "a freshly cooked plated meal of ${meal.displayMealName}. " +
-            "Simple, beautiful, clean plated food dish on a warm wooden dining table, " +
-            "natural daylight, photorealistic culinary presentation, no people, no text, no watermarks."
     }
 
     private fun updateImageState(key: String, state: MealImageState) {

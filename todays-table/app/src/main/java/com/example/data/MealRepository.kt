@@ -1,10 +1,6 @@
 package com.example.data
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.util.Base64
-import android.util.Log
 import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import coil.memory.MemoryCache
@@ -12,8 +8,6 @@ import com.example.BuildConfig
 import com.example.model.MealImageState
 import com.example.model.RateMealRequest
 import com.example.model.UnratedMeal
-import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
@@ -27,8 +21,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val TAG = "MealRepository"
-
 class MealRepository(private val context: Context) {
 
     companion object {
@@ -36,13 +28,10 @@ class MealRepository(private val context: Context) {
             get() = BuildConfig.DEFAULT_WEB_APP_URL
         val DEFAULT_GOOGLE_SHEET_URL: String
             get() = BuildConfig.DEFAULT_GOOGLE_SHEET_URL
-        val DEFAULT_GEMINI_API_KEY: String
-            get() = BuildConfig.GEMINI_API_KEY
 
         private const val PREFS_NAME = "meal_rater_prefs"
         private const val KEY_WEB_APP_URL = "web_app_url"
         private const val KEY_GOOGLE_SHEET_URL = "google_sheet_url"
-        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_CACHED_MEALS_JSON = "cached_unrated_meals_v7"
         private const val KEY_URL_CACHE_PREFIX = "hf_img_url_v6_"
         private const val KEY_LOCALLY_COMPLETED_MEALS = "locally_completed_meals_v1"
@@ -57,12 +46,6 @@ class MealRepository(private val context: Context) {
 
     private val prefs by lazy {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    }
-
-    private val aiImageCacheDir: File by lazy {
-        File(context.filesDir, "yp_ai_images_v4").apply {
-            if (!exists()) mkdirs()
-        }
     }
 
     private val httpClient: OkHttpClient by lazy {
@@ -85,9 +68,6 @@ class MealRepository(private val context: Context) {
     @Volatile
     var lastAppsScriptIncludedColumnE: Boolean = false
         private set
-
-    @Volatile
-    private var imageApiBillingRequired: Boolean = false
 
     fun getSavedWebAppUrl(): String {
         return prefs.getString(KEY_WEB_APP_URL, DEFAULT_WEB_APP_URL)
@@ -118,23 +98,6 @@ class MealRepository(private val context: Context) {
         prefs.edit()
             .putString(KEY_GOOGLE_SHEET_URL, url.trim())
             .remove(KEY_CACHED_MEALS_JSON)
-            .apply()
-    }
-
-    fun getSavedGeminiApiKey(): String {
-        val fromPrefs = prefs.getString(KEY_GEMINI_API_KEY, null)?.trim().orEmpty()
-        if (fromPrefs.isNotBlank()) return fromPrefs
-        val fromBuildConfig = runCatching { BuildConfig.GEMINI_API_KEY }.getOrNull()?.trim().orEmpty()
-        if (fromBuildConfig.isNotBlank() && fromBuildConfig != "MY_GEMINI_API_KEY") {
-            return fromBuildConfig
-        }
-        return DEFAULT_GEMINI_API_KEY
-    }
-
-    fun saveGeminiApiKey(apiKey: String) {
-        imageApiBillingRequired = false
-        prefs.edit()
-            .putString(KEY_GEMINI_API_KEY, apiKey.trim())
             .apply()
     }
 
@@ -222,27 +185,10 @@ class MealRepository(private val context: Context) {
 
         evictUrlFromCoilCache(cachedUrl)
         evictUrlFromCoilCache(ratedMeal.imageUrl)
-
-        runCatching {
-            val aiFile = File(aiImageCacheDir, "ai_$key.png")
-            if (aiFile.exists()) aiFile.delete()
-        }
     }
 
     fun pruneStaleImageCaches(activeUnratedMeals: List<UnratedMeal>) {
         val activeKeys = activeUnratedMeals.map { it.imageCacheKey }.toSet()
-
-        runCatching {
-            aiImageCacheDir.listFiles()?.forEach { file ->
-                val name = file.name
-                if (name.startsWith("ai_") && name.endsWith(".png")) {
-                    val key = name.removePrefix("ai_").removeSuffix(".png")
-                    if (key !in activeKeys) {
-                        file.delete()
-                    }
-                }
-            }
-        }
 
         runCatching {
             val allPrefs = prefs.all
@@ -273,25 +219,6 @@ class MealRepository(private val context: Context) {
             val loader = context.imageLoader
             loader.memoryCache?.remove(MemoryCache.Key(url))
             loader.diskCache?.remove(url)
-        }
-    }
-
-    fun getCachedAiBitmap(meal: UnratedMeal): Bitmap? {
-        val file = File(aiImageCacheDir, "ai_${meal.imageCacheKey}.png")
-        if (file.exists()) {
-            return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-        }
-        return null
-    }
-
-    fun saveAiBitmapToCache(meal: UnratedMeal, bitmap: Bitmap) {
-        runCatching {
-            val file = File(aiImageCacheDir, "ai_${meal.imageCacheKey}.png")
-            FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 92, out)
-            }
-        }.onFailure { e ->
-            Log.w(TAG, "Failed to cache YellowPicnic AI bitmap", e)
         }
     }
 
@@ -332,10 +259,6 @@ class MealRepository(private val context: Context) {
             prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", directUrl).apply()
             return MealImageState.OnlineImage(directUrl)
         }
-        val cachedBitmap = getCachedAiBitmap(meal)
-        if (cachedBitmap != null) {
-            return MealImageState.AiGenerated(cachedBitmap)
-        }
         val key = meal.imageCacheKey
         val cachedUrl = prefs.getString("$KEY_URL_CACHE_PREFIX$key", null)
         if (!cachedUrl.isNullOrBlank() && cachedUrl.startsWith("http") &&
@@ -347,157 +270,6 @@ class MealRepository(private val context: Context) {
             return MealImageState.OnlineImage(meal.imageUrl)
         }
         return null
-    }
-
-    suspend fun generatePlatedImageWithLocalApiKey(prompt: String): Bitmap? =
-        withContext(Dispatchers.IO) {
-            if (imageApiBillingRequired) {
-                return@withContext null
-            }
-            val apiKey = getSavedGeminiApiKey()
-            if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
-                return@withContext null
-            }
-
-            val modelsToTry = listOf(
-                "gemini-3.1-flash-lite-image",
-                "gemini-nano-banana-2.1"
-            )
-
-            for (modelName in modelsToTry) {
-                val bitmap = callGeminiRestImageApi(apiKey, modelName, prompt)
-                if (bitmap != null) {
-                    return@withContext bitmap
-                }
-                if (imageApiBillingRequired) {
-                    break
-                }
-            }
-            null
-        }
-
-    suspend fun resolveYellowPicnicFallbackImage(meal: UnratedMeal): MealImageState =
-        withContext(Dispatchers.IO) {
-            val cachedUrl = prefs.getString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", null)
-            if (!cachedUrl.isNullOrBlank() && cachedUrl.startsWith("http")) {
-                return@withContext MealImageState.OnlineImage(cachedUrl)
-            }
-
-            val apiKey = getSavedGeminiApiKey()
-            val dishQuery = if (apiKey.isNotBlank() && apiKey != "MY_GEMINI_API_KEY") {
-                generateDishPhotoQueryWithGemini(apiKey, meal.displayMealName)
-            } else {
-                null
-            } ?: "${meal.displayMealName} cooked plated dish food photography"
-
-            val encoded = URLEncoder.encode(dishQuery, "UTF-8")
-            val photoUrl = "https://tse2.mm.bing.net/th?q=$encoded&w=800&h=500&c=7&rs=1&p=0"
-            prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", photoUrl).apply()
-            MealImageState.OnlineImage(photoUrl)
-        }
-
-    private fun generateDishPhotoQueryWithGemini(apiKey: String, mealName: String): String? {
-        return runCatching {
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
-            val promptText =
-                "Write a 5 to 7 word food photography search query for a plated restaurant dish of: \"$mealName\". " +
-                    "Return ONLY the plain search words, no quotes, no punctuation."
-            val bodyJson = JSONObject().apply {
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", promptText))
-                        )
-                    )
-                )
-            }
-            val req = Request.Builder()
-                .url(url)
-                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val root = JSONObject(resp.body?.string() ?: return null)
-                val text = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text", "")
-                    ?.trim()
-                    ?.replace("\"", "")
-                    ?.replace("\n", " ")
-                text?.takeIf { it.length in 5..80 }
-            }
-        }.getOrNull()
-    }
-
-    private fun callGeminiRestImageApi(
-        apiKey: String,
-        modelName: String,
-        prompt: String
-    ): Bitmap? {
-        return runCatching {
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey"
-            val bodyJson = JSONObject().apply {
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", prompt))
-                        )
-                    )
-                )
-                put(
-                    "generationConfig",
-                    JSONObject().put(
-                        "responseModalities",
-                        JSONArray().put("TEXT").put("IMAGE")
-                    )
-                )
-            }
-
-            val req = Request.Builder()
-                .url(url)
-                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    Log.w(TAG, "Local Gemini REST image call ($modelName) HTTP ${resp.code}")
-                    if (resp.code == 402) {
-                        imageApiBillingRequired = true
-                    }
-                    return null
-                }
-                val respStr = resp.body?.string() ?: return null
-                val root = JSONObject(respStr)
-                val candidates = root.optJSONArray("candidates") ?: return null
-                for (i in 0 until candidates.length()) {
-                    val parts = candidates.optJSONObject(i)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?: continue
-                    for (j in 0 until parts.length()) {
-                        val inlineData = parts.optJSONObject(j)?.optJSONObject("inlineData")
-                            ?: parts.optJSONObject(j)?.optJSONObject("inline_data")
-                            ?: continue
-                        val b64 = inlineData.optString("data", "")
-                        if (b64.isNotBlank()) {
-                            val bytes = Base64.decode(b64, Base64.DEFAULT)
-                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            if (decoded != null) return decoded
-                        }
-                    }
-                }
-                null
-            }
-        }.getOrNull()
     }
 
     suspend fun fetchUnratedMeals(webAppUrl: String): List<UnratedMeal> =
