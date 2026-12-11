@@ -82,13 +82,17 @@ function doGet(e) {
         tabName === "HelloFresh" && rawCellNote
           ? formatDeliveryWeekLabel(rawCellNote)
           : null;
+      const noteImageUrl =
+        tabName === "HelloFresh" && rawCellNote
+          ? extractImageUrlFromCellNote(rawCellNote)
+          : null;
       const isDirectImageLink =
         Boolean(linkUrl) &&
         (/\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(linkUrl) ||
           /\/wp-content\/uploads\//i.test(linkUrl));
       const imageUrl = isDirectImageLink
         ? linkUrl
-        : resolveMealImage(tabName, mealName, linkUrl);
+        : (noteImageUrl || resolveMealImage(tabName, mealName, linkUrl));
 
       allUnratedMeals.push({
         tab: tabName,
@@ -108,7 +112,7 @@ function doGet(e) {
 function formatDeliveryWeekLabel(rawNote) {
   if (!rawNote) return null;
   const firstLine = String(rawNote).split(/\r?\n/)[0].trim();
-  if (!firstLine) return null;
+  if (!firstLine || /^image\s*:/i.test(firstLine)) return null;
   const isoMatch = firstLine.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (isoMatch) {
     const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -122,6 +126,26 @@ function formatDeliveryWeekLabel(rawNote) {
     .replace(/^(?:delivery\s*week|delivery)\s*:\s*/i, "Week of ")
     .replace(/,\s*\d{4}$/, "")
     .trim() || null;
+}
+
+function extractImageUrlFromCellNote(rawNote) {
+  if (!rawNote) return null;
+  const match = String(rawNote).match(/^image\s*:\s*(https?:\/\/\S+)/im);
+  if (match && match[1] && !isInvalidHelloFreshPlaceholderImage(match[1])) {
+    return match[1].trim();
+  }
+  return null;
+}
+
+function isInvalidHelloFreshPlaceholderImage(url) {
+  if (!url) return true;
+  const lower = String(url).toLowerCase();
+  return (
+    lower.indexOf("hellofresh-logo") !== -1 ||
+    lower.indexOf("hellofresh_box_") !== -1 ||
+    lower.indexOf("/cms/raf/") !== -1 ||
+    lower.indexOf("/cms/seo/campaign/") !== -1
+  );
 }
 
 // POST: Writes Date (Col A), Anissa (Col C), Adamme (Col D), optional Notes, clears temp notes, & moves row below unrated
@@ -204,33 +228,41 @@ function resolveMealImage(tabName, mealName, recipeUrl) {
   }
 
   const cache = CacheService.getScriptCache();
-  const cacheKey = "img_" + tabName + "_" + Utilities.base64Encode(mealName).slice(0, 50);
+  const cacheKey = "img_v2_" + tabName + "_" + Utilities.base64Encode(mealName).slice(0, 50);
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
   let imageUrl = null;
-  // 1. If Column B has a hyperlink, try extracting og:image first
+  // Extract og:image from the linked HelloFresh recipe page only if it loads cleanly,
+  // does not redirect to a different recipe ID, and is not a generic placeholder logo/box.
   if (recipeUrl) {
     try {
-      const html = UrlFetchApp.fetch(recipeUrl, { muteHttpExceptions: true }).getContentText();
-      const ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
-                   || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-      if (ogMatch && ogMatch[1]) imageUrl = ogMatch[1];
-    } catch (_) {}
-  }
+      const resp = UrlFetchApp.fetch(recipeUrl, { muteHttpExceptions: true });
+      if (resp.getResponseCode() === 200) {
+        const html = resp.getContentText();
+        const expectedIdMatch = String(recipeUrl).match(/-([a-f0-9]{24})(?:[/?#]|$)/i);
+        const canonicalMatch =
+          html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i) ||
+          html.match(/<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i);
+        let redirectedToDifferentRecipe = false;
+        if (expectedIdMatch && canonicalMatch && canonicalMatch[1]) {
+          const canonicalIdMatch = canonicalMatch[1].match(/-([a-f0-9]{24})(?:[/?#]|$)/i);
+          if (
+            canonicalIdMatch &&
+            canonicalIdMatch[1].toLowerCase() !== expectedIdMatch[1].toLowerCase()
+          ) {
+            redirectedToDifferentRecipe = true;
+          }
+        }
 
-  // 2. Image search: prefix with "HelloFresh" for HelloFresh tab
-  if (!imageUrl) {
-    try {
-      const searchQuery = "HelloFresh " + mealName;
-      const searchUrl = "https://www.bing.com/images/search?q=" + encodeURIComponent(searchQuery) + "&first=1";
-      const html = UrlFetchApp.fetch(searchUrl, {
-        muteHttpExceptions: true,
-        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
-      }).getContentText();
-      const murlMatch = html.match(/murl&quot;:&quot;(https?:\/\/[^&]+?)&quot;/i);
-      if (murlMatch && murlMatch[1]) {
-        imageUrl = murlMatch[1];
+        if (!redirectedToDifferentRecipe) {
+          const ogMatch =
+            html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+            html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+          if (ogMatch && ogMatch[1] && !isInvalidHelloFreshPlaceholderImage(ogMatch[1])) {
+            imageUrl = ogMatch[1].trim();
+          }
+        }
       }
     } catch (_) {}
   }

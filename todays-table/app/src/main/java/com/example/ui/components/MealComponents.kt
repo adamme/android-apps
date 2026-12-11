@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -304,6 +305,14 @@ fun GenericPlatedMealBanner(
     isLoading: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    if (meal.isHelloFresh) {
+        HelloFreshFallbackBanner(
+            isLoading = isLoading,
+            modifier = modifier
+        )
+        return
+    }
+
     val paletteIndex = abs(meal.displayMealName.hashCode()) % curatedCulinaryPalettes.size
     val palette = curatedCulinaryPalettes[paletteIndex]
     val dishIcon = pickDishIcon(meal.displayMealName)
@@ -353,6 +362,56 @@ fun GenericPlatedMealBanner(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HelloFreshFallbackBanner(
+    isLoading: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF91C11E), Color(0xFF6FA314))
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                modifier = Modifier.size(84.dp),
+                shape = CircleShape,
+                color = Color.White,
+                shadowElevation = 4.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(66.dp),
+                            strokeWidth = 2.5.dp,
+                            color = Color(0xFF91C11E).copy(alpha = 0.45f)
+                        )
+                    }
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_hellofresh_lime),
+                        contentDescription = stringResource(R.string.badge_hellofresh),
+                        modifier = Modifier.size(56.dp)
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.badge_hellofresh),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White
+            )
         }
     }
 }

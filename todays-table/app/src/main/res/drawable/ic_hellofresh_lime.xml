@@ -1,0 +1,44 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <!-- Crisp HelloFresh-inspired lime emblem (infinitely sharp vector at any DPI) -->
+    <!-- Leaf -->
+    <path
+        android:fillColor="#4B7B10"
+        android:pathData="M48,22 C48,11 58,6 68,8 C66,18 58,24 48,22 Z" />
+    <!-- Stem -->
+    <path
+        android:fillColor="#3A630B"
+        android:pathData="M46.5,24 L49.5,24 L49.5,14 L46.5,14 Z" />
+    <!-- Outer lime body -->
+    <path
+        android:fillColor="#91C11E"
+        android:pathData="M48,22 C66,22 78,36 78,54 C78,72 65,86 48,86 C31,86 18,72 18,54 C18,36 30,22 48,22 Z" />
+    <!-- Subtle inner highlight ring -->
+    <path
+        android:fillColor="#A6D435"
+        android:pathData="M48,27 C62.5,27 72.5,38.5 72.5,54 C72.5,69.5 62,80.5 48,80.5 C34,80.5 23.5,69.5 23.5,54 C23.5,38.5 33.5,27 48,27 Z" />
+    <!-- Clean white citrus segments -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.92"
+        android:pathData="M46.5,35 L49.5,35 L49.5,73 L46.5,73 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.92"
+        android:pathData="M30,52.5 L66,52.5 L66,55.5 L30,55.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.85"
+        android:pathData="M35.5,40.5 L60.5,65.5 L58.5,67.5 L33.5,42.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.85"
+        android:pathData="M60.5,42.5 L35.5,67.5 L33.5,65.5 L58.5,40.5 Z" />
+    <!-- Center pith dot -->
+    <path
+        android:fillColor="#91C11E"
+        android:pathData="M48,49 A5,5 0 1,1 47.99,49 Z" />
+</vector>

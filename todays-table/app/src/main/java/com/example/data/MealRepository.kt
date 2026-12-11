@@ -43,8 +43,8 @@ class MealRepository(private val context: Context) {
         private const val KEY_WEB_APP_URL = "web_app_url"
         private const val KEY_GOOGLE_SHEET_URL = "google_sheet_url"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
-        private const val KEY_CACHED_MEALS_JSON = "cached_unrated_meals_v6"
-        private const val KEY_URL_CACHE_PREFIX = "hf_img_url_v5_"
+        private const val KEY_CACHED_MEALS_JSON = "cached_unrated_meals_v7"
+        private const val KEY_URL_CACHE_PREFIX = "hf_img_url_v6_"
         private const val KEY_LOCALLY_COMPLETED_MEALS = "locally_completed_meals_v1"
 
         private val AVERAGE_KEYS = setOf(
@@ -306,8 +306,28 @@ class MealRepository(private val context: Context) {
             .containsMatchIn(trimmed)
     }
 
+    internal fun isValidHelloFreshMealImageUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http", ignoreCase = true)) return false
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.contains("hellofresh-logo") ||
+            lower.contains("hellofresh_box_") ||
+            lower.contains("/cms/raf/") ||
+            lower.contains("/cms/seo/campaign/")
+        ) {
+            return false
+        }
+        return true
+    }
+
     fun getImmediateCachedImageState(meal: UnratedMeal): MealImageState? {
         if (meal.isYellowPicnic && isYellowPicnicProductImageUrl(meal.imageUrl)) {
+            val directUrl = meal.imageUrl!!.trim()
+            prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", directUrl).apply()
+            return MealImageState.OnlineImage(directUrl)
+        }
+        if (meal.isHelloFresh && isValidHelloFreshMealImageUrl(meal.imageUrl)) {
             val directUrl = meal.imageUrl!!.trim()
             prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", directUrl).apply()
             return MealImageState.OnlineImage(directUrl)
@@ -318,10 +338,12 @@ class MealRepository(private val context: Context) {
         }
         val key = meal.imageCacheKey
         val cachedUrl = prefs.getString("$KEY_URL_CACHE_PREFIX$key", null)
-        if (!cachedUrl.isNullOrBlank() && cachedUrl.startsWith("http")) {
+        if (!cachedUrl.isNullOrBlank() && cachedUrl.startsWith("http") &&
+            (!meal.isHelloFresh || isValidHelloFreshMealImageUrl(cachedUrl))
+        ) {
             return MealImageState.OnlineImage(cachedUrl)
         }
-        if (!meal.imageUrl.isNullOrBlank() && meal.imageUrl.startsWith("http")) {
+        if (!meal.isHelloFresh && !meal.imageUrl.isNullOrBlank() && meal.imageUrl.startsWith("http")) {
             return MealImageState.OnlineImage(meal.imageUrl)
         }
         return null
@@ -904,23 +926,23 @@ class MealRepository(private val context: Context) {
 
     suspend fun resolveHelloFreshImage(meal: UnratedMeal): MealImageState =
         withContext(Dispatchers.IO) {
-            if (!meal.imageUrl.isNullOrBlank() && meal.imageUrl.startsWith("http") &&
-                !meal.imageUrl.contains("hellofresh-logo", ignoreCase = true)
-            ) {
-                prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", meal.imageUrl).apply()
-                return@withContext MealImageState.OnlineImage(meal.imageUrl)
+            if (isValidHelloFreshMealImageUrl(meal.imageUrl)) {
+                val validUrl = meal.imageUrl!!.trim()
+                prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", validUrl).apply()
+                return@withContext MealImageState.OnlineImage(validUrl)
             }
 
             val cachedUrl = prefs.getString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", null)
-            if (!cachedUrl.isNullOrBlank() && cachedUrl.startsWith("http")) {
-                return@withContext MealImageState.OnlineImage(cachedUrl)
+            if (isValidHelloFreshMealImageUrl(cachedUrl)) {
+                return@withContext MealImageState.OnlineImage(cachedUrl!!.trim())
             }
 
             if (!meal.recipeUrl.isNullOrBlank() && meal.recipeUrl.startsWith("http")) {
                 val ogImage = fetchOpenGraphImage(meal.recipeUrl)
-                if (!ogImage.isNullOrBlank() && !ogImage.contains("hellofresh-logo", ignoreCase = true)) {
-                    prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", ogImage).apply()
-                    return@withContext MealImageState.OnlineImage(ogImage)
+                if (isValidHelloFreshMealImageUrl(ogImage)) {
+                    val validOg = ogImage!!.trim()
+                    prefs.edit().putString("$KEY_URL_CACHE_PREFIX${meal.imageCacheKey}", validOg).apply()
+                    return@withContext MealImageState.OnlineImage(validOg)
                 }
             }
 
@@ -940,6 +962,16 @@ class MealRepository(private val context: Context) {
 
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
+                // Reject redirects to a completely different HelloFresh recipe ID
+                val expectedId = Regex("""-([a-f0-9]{24})(?:[/?#]|$)""", RegexOption.IGNORE_CASE)
+                    .find(url)?.groupValues?.getOrNull(1)
+                val finalUrl = resp.request.url.toString()
+                val finalId = Regex("""-([a-f0-9]{24})(?:[/?#]|$)""", RegexOption.IGNORE_CASE)
+                    .find(finalUrl)?.groupValues?.getOrNull(1)
+                if (expectedId != null && finalId != null && !expectedId.equals(finalId, ignoreCase = true)) {
+                    return null
+                }
+
                 val html = resp.body?.string() ?: return null
                 val ogRegex = Regex(
                     """<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']""",
@@ -951,7 +983,7 @@ class MealRepository(private val context: Context) {
                 )
                 val match = ogRegex.find(html)?.groupValues?.getOrNull(1)
                     ?: reverseOgRegex.find(html)?.groupValues?.getOrNull(1)
-                match?.replace("&amp;", "&")?.takeIf { it.startsWith("http") }
+                match?.replace("&amp;", "&")?.takeIf { isValidHelloFreshMealImageUrl(it) }
             }
         }.getOrNull()
     }

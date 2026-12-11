@@ -96,9 +96,10 @@ function syncHelloFreshUpcomingMeals() {
           (recipeId && unratedRowByKey["id:" + recipeId]) ||
           unratedRowByKey["name:" + normFull] ||
           unratedRowByKey["name:" + normShort];
-        if (unratedEntry && item.deliveryWeekNote && unratedEntry.note !== item.deliveryWeekNote) {
-          sheet.getRange(unratedEntry.row, 2).setNote(item.deliveryWeekNote);
-          unratedEntry.note = item.deliveryWeekNote;
+        const desiredNote = buildHelloFreshTempCellNote(item.deliveryWeekNote, item.imageUrl);
+        if (unratedEntry && desiredNote && unratedEntry.note !== desiredNote) {
+          sheet.getRange(unratedEntry.row, 2).setNote(desiredNote);
+          unratedEntry.note = desiredNote;
         }
         continue;
       }
@@ -154,8 +155,9 @@ function syncHelloFreshUpcomingMeals() {
       } else {
         mealCell.setValue(mealItem.name);
       }
-      if (mealItem.deliveryWeekNote) {
-        mealCell.setNote(mealItem.deliveryWeekNote);
+      const tempNote = buildHelloFreshTempCellNote(mealItem.deliveryWeekNote, mealItem.imageUrl);
+      if (tempNote) {
+        mealCell.setNote(tempNote);
       } else {
         mealCell.clearNote();
       }
@@ -220,12 +222,13 @@ function fetchHelloFreshUpcomingMeals() {
     "yyyy-MM-dd"
   );
 
-  // Filter for active RUNNING deliveries in the future and sort ascending by deliveryDate
+  // Filter for active upcoming deliveries (including locked/confirmed deliveries before arrival) and sort ascending
+  const inactiveStates = ["SKIPPED", "CANCELLED", "CANCELED", "PAUSED", "DELIVERED"];
   const futureDeliveries = items
     .filter(function (item) {
       if (configuredSubId && String(item.subscriptionId) !== configuredSubId) return false;
       const state = String(item.state || item.status || "").toUpperCase();
-      if (state !== "RUNNING" || item.deliveryBlocked) return false;
+      if (!state || inactiveStates.indexOf(state) !== -1 || item.deliveryBlocked) return false;
       const deliveryDate = String(item.deliveryDate || "").slice(0, 10);
       return deliveryDate >= todayStr;
     })
@@ -375,6 +378,17 @@ function formatHelloFreshWeekNote(isoDate) {
   const day = Number(m[3]);
   if (monthIdx < 0 || monthIdx > 11 || !day) return "";
   return "Week of " + months[monthIdx] + " " + day + ", " + m[1];
+}
+
+function buildHelloFreshTempCellNote(deliveryWeekNote, imageUrl) {
+  const lines = [];
+  const weekLine = String(deliveryWeekNote || "").trim();
+  if (weekLine) lines.push(weekLine);
+  const img = String(imageUrl || "").trim();
+  if (/^https?:\/\//i.test(img)) {
+    lines.push("Image: " + img);
+  }
+  return lines.join("\n");
 }
 
 /**
