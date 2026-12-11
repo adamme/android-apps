@@ -8,7 +8,8 @@ const YELLOW_PICNIC_ACCOUNT_URL = "https://yellowpicnic.com/account/";
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-function syncYellowPicnicUpcomingMeals() {
+function syncYellowPicnicUpcomingMeals(maxOrders) {
+  const orderCount = Math.max(1, Number(maxOrders) || 1);
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
@@ -54,7 +55,7 @@ function syncYellowPicnicUpcomingMeals() {
       }
     }
 
-    const upcomingMeals = fetchYellowPicnicUpcomingMeals();
+    const upcomingMeals = fetchYellowPicnicUpcomingMeals(orderCount);
     Logger.log("Upcoming meals on YellowPicnic account: " + JSON.stringify(upcomingMeals));
 
     if (!upcomingMeals || upcomingMeals.length === 0) {
@@ -158,7 +159,8 @@ function syncYellowPicnicUpcomingMeals() {
   }
 }
 
-function fetchYellowPicnicUpcomingMeals() {
+function fetchYellowPicnicUpcomingMeals(maxOrders) {
+  const orderCount = Math.max(1, Number(maxOrders) || 1);
   const scriptProps = PropertiesService.getScriptProperties();
   let username = (scriptProps.getProperty("YELLOW_PICNIC_USERNAME") || "").trim();
   let password = (scriptProps.getProperty("YELLOW_PICNIC_PASSWORD") || "").trim();
@@ -268,8 +270,8 @@ function fetchYellowPicnicUpcomingMeals() {
     });
   }
 
-  // 4a. Check the latest locked-in Recent Order (/account/view-order/<id>/)
-  const latestOrderMeals = fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar);
+  // 4a. Check the latest locked-in Recent Order(s) (/account/view-order/<id>/)
+  const latestOrderMeals = fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, orderCount);
   for (const mealName of latestOrderMeals) {
     addMealIfUnique(mealName, null);
   }
@@ -283,49 +285,86 @@ function fetchYellowPicnicUpcomingMeals() {
   return combinedMeals;
 }
 
-function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar) {
+function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, maxOrders) {
   if (!accountHtml) return [];
-  const ordersSectionMatch = accountHtml.match(
-    /<section[^>]*class=["'][^"']*ycwc-panel--orders[^"']*["'][^>]*>([\s\S]*?)<\/section>/i
-  );
-  const searchHtml = ordersSectionMatch ? ordersSectionMatch[1] : accountHtml;
-  const orderLinkMatch = searchHtml.match(/href=["'](https?:\/\/yellowpicnic\.com\/account\/view-order\/\d+\/?)["']/i);
-  if (!orderLinkMatch || !orderLinkMatch[1]) {
-    return [];
-  }
+  const limit = Math.max(1, Number(maxOrders) || 1);
+  let searchHtml = accountHtml;
 
-  const orderUrl = orderLinkMatch[1];
-  const orderResp = UrlFetchApp.fetch(orderUrl, {
-    method: "get",
-    followRedirects: true,
-    muteHttpExceptions: true,
-    headers: {
-      "User-Agent": BROWSER_USER_AGENT,
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Cookie": formatCookieHeader(cookieJar),
-      "Referer": YELLOW_PICNIC_ACCOUNT_URL
+  if (limit > 1) {
+    try {
+      const ordersResp = UrlFetchApp.fetch(YELLOW_PICNIC_ACCOUNT_URL + "orders/", {
+        method: "get",
+        followRedirects: true,
+        muteHttpExceptions: true,
+        headers: {
+          "User-Agent": BROWSER_USER_AGENT,
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Cookie": formatCookieHeader(cookieJar),
+          "Referer": YELLOW_PICNIC_ACCOUNT_URL
+        }
+      });
+      if (ordersResp.getResponseCode() === 200) {
+        searchHtml = ordersResp.getContentText();
+      }
+    } catch (_) {}
+  } else {
+    const ordersSectionMatch = accountHtml.match(
+      /<section[^>]*class=["'][^"']*ycwc-panel--orders[^"']*["'][^>]*>([\s\S]*?)<\/section>/i
+    );
+    if (ordersSectionMatch) {
+      searchHtml = ordersSectionMatch[1];
     }
-  });
-  if (orderResp.getResponseCode() !== 200) {
-    Logger.log("Warning: failed to fetch latest YellowPicnic order " + orderUrl + " (HTTP " + orderResp.getResponseCode() + ")");
-    return [];
   }
 
-  const orderHtml = orderResp.getContentText();
+  const orderUrls = [];
+  const seenOrders = new Set();
+  const orderLinkRegex = /https?:\/\/yellowpicnic\.com\/account\/view-order\/(\d+)\/?/gi;
+  let linkMatch;
+  while ((linkMatch = orderLinkRegex.exec(searchHtml)) !== null && orderUrls.length < limit) {
+    const orderId = linkMatch[1];
+    if (!seenOrders.has(orderId)) {
+      seenOrders.add(orderId);
+      orderUrls.push(linkMatch[0]);
+    }
+  }
+
   const meals = [];
-  const labelRegex = /<span[^>]*class=["'][^"']*ycwc-order-item-label[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
-  let m;
-  while ((m = labelRegex.exec(orderHtml)) !== null) {
-    const rawText = m[1].replace(/<[^>]+>/g, "");
-    const decoded = decodeHtmlEntities(rawText)
-      .replace(/\s+x\s+\d+\s*$/i, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (decoded) {
-      meals.push(decoded);
+  for (let i = 0; i < orderUrls.length; i++) {
+    const orderUrl = orderUrls[i];
+    const orderResp = UrlFetchApp.fetch(orderUrl, {
+      method: "get",
+      followRedirects: true,
+      muteHttpExceptions: true,
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Cookie": formatCookieHeader(cookieJar),
+        "Referer": YELLOW_PICNIC_ACCOUNT_URL
+      }
+    });
+    if (orderResp.getResponseCode() !== 200) {
+      Logger.log("Warning: failed to fetch YellowPicnic order " + orderUrl + " (HTTP " + orderResp.getResponseCode() + ")");
+      continue;
     }
+
+    const orderHtml = orderResp.getContentText();
+    const orderMeals = [];
+    const labelRegex = /<span[^>]*class=["'][^"']*ycwc-order-item-label[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
+    let m;
+    while ((m = labelRegex.exec(orderHtml)) !== null) {
+      const rawText = m[1].replace(/<[^>]+>/g, "");
+      const decoded = decodeHtmlEntities(rawText)
+        .replace(/\s+x\s+\d+\s*$/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (decoded) {
+        orderMeals.push(decoded);
+        meals.push(decoded);
+      }
+    }
+    Logger.log("Parsed " + orderMeals.length + " meal(s) from YellowPicnic order (" + orderUrl + "): " + JSON.stringify(orderMeals));
   }
-  Logger.log("Parsed " + meals.length + " meal(s) from latest YellowPicnic order (" + orderUrl + "): " + JSON.stringify(meals));
+
   return meals;
 }
 

@@ -60,16 +60,32 @@ import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.model.MealImageState
 import com.example.model.UnratedMeal
+import com.example.ui.theme.HelloFreshAccentDark
+import com.example.ui.theme.HelloFreshAccentLight
 import com.example.ui.theme.HelloFreshBgDark
 import com.example.ui.theme.HelloFreshBgLight
 import com.example.ui.theme.HelloFreshBorderDark
 import com.example.ui.theme.HelloFreshBorderLight
+import com.example.ui.theme.HelloFreshButtonDark
+import com.example.ui.theme.HelloFreshButtonLight
+import com.example.ui.theme.HelloFreshCardSurfaceDark
+import com.example.ui.theme.HelloFreshCardSurfaceLight
+import com.example.ui.theme.HelloFreshOnButtonDark
+import com.example.ui.theme.HelloFreshOnButtonLight
 import com.example.ui.theme.HelloFreshTextDark
 import com.example.ui.theme.HelloFreshTextLight
+import com.example.ui.theme.YellowPicnicAccentDark
+import com.example.ui.theme.YellowPicnicAccentLight
 import com.example.ui.theme.YellowPicnicBgDark
 import com.example.ui.theme.YellowPicnicBgLight
 import com.example.ui.theme.YellowPicnicBorderDark
 import com.example.ui.theme.YellowPicnicBorderLight
+import com.example.ui.theme.YellowPicnicButtonDark
+import com.example.ui.theme.YellowPicnicButtonLight
+import com.example.ui.theme.YellowPicnicCardSurfaceDark
+import com.example.ui.theme.YellowPicnicCardSurfaceLight
+import com.example.ui.theme.YellowPicnicOnButtonDark
+import com.example.ui.theme.YellowPicnicOnButtonLight
 import com.example.ui.theme.YellowPicnicTextDark
 import com.example.ui.theme.YellowPicnicTextLight
 import kotlin.math.abs
@@ -414,6 +430,40 @@ fun UnratedMealCard(
     onOpenRecipe: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isDark = isSystemInDarkTheme()
+    val isHelloFresh = meal.isHelloFresh
+
+    val cardSurface = when {
+        isHelloFresh && isDark -> HelloFreshCardSurfaceDark
+        isHelloFresh && !isDark -> HelloFreshCardSurfaceLight
+        !isHelloFresh && isDark -> YellowPicnicCardSurfaceDark
+        else -> YellowPicnicCardSurfaceLight
+    }
+    val cardBorderColor = when {
+        isHelloFresh && isDark -> HelloFreshBorderDark.copy(alpha = 0.42f)
+        isHelloFresh && !isDark -> HelloFreshBorderLight.copy(alpha = 0.45f)
+        !isHelloFresh && isDark -> YellowPicnicBorderDark.copy(alpha = 0.45f)
+        else -> YellowPicnicBorderLight.copy(alpha = 0.50f)
+    }
+    val accentStripeColor = when {
+        isHelloFresh && isDark -> HelloFreshAccentDark
+        isHelloFresh && !isDark -> HelloFreshAccentLight
+        !isHelloFresh && isDark -> YellowPicnicAccentDark
+        else -> YellowPicnicAccentLight
+    }
+    val rateButtonContainer = when {
+        isHelloFresh && isDark -> HelloFreshButtonDark
+        isHelloFresh && !isDark -> HelloFreshButtonLight
+        !isHelloFresh && isDark -> YellowPicnicButtonDark
+        else -> YellowPicnicButtonLight
+    }
+    val rateButtonContent = when {
+        isHelloFresh && isDark -> HelloFreshOnButtonDark
+        isHelloFresh && !isDark -> HelloFreshOnButtonLight
+        !isHelloFresh && isDark -> YellowPicnicOnButtonDark
+        else -> YellowPicnicOnButtonLight
+    }
+
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -422,16 +472,23 @@ fun UnratedMealCard(
             .testTag("meal_card_${meal.uniqueId}"),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = cardSurface
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        border = BorderStroke(1.5.dp, cardBorderColor)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             MealPhotoBanner(
                 meal = meal,
                 imageState = imageState,
                 height = 185.dp
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .background(accentStripeColor)
             )
 
             Column(
@@ -466,6 +523,7 @@ fun UnratedMealCard(
                             onClick = { onOpenRecipe(meal.recipeUrl) },
                             modifier = Modifier.testTag("open_recipe_btn_${meal.uniqueId}"),
                             shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, cardBorderColor),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Icon(
@@ -490,8 +548,8 @@ fun UnratedMealCard(
                         modifier = Modifier.testTag("rate_meal_button_${meal.uniqueId}"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
+                            containerColor = rateButtonContainer,
+                            contentColor = rateButtonContent
                         ),
                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
                     ) {
