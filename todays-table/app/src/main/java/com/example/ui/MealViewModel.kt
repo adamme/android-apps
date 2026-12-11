@@ -75,7 +75,7 @@ class MealViewModel(
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     init {
-        val cachedMeals = repository.getCachedUnratedMeals()
+        val cachedMeals = repository.getCachedUnratedMeals()?.let { sortMealsByUpcomingWeek(it) }
         if (!cachedMeals.isNullOrEmpty()) {
             val initialImages = mutableMapOf<String, MealImageState>()
             cachedMeals.forEach { meal ->
@@ -112,12 +112,23 @@ class MealViewModel(
         }
     }
 
+    private fun sortMealsByUpcomingWeek(meals: List<UnratedMeal>): List<UnratedMeal> {
+        return meals
+            .withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<UnratedMeal>> { it.value.deliveryWeekSortKey }
+                    .thenBy { it.index }
+            )
+            .map { it.value }
+    }
+
     private fun applyMealsUpdate(meals: List<UnratedMeal>) {
-        val activeKeys = meals.map { it.imageCacheKey }.toSet()
+        val sortedMeals = sortMealsByUpcomingWeek(meals)
+        val activeKeys = sortedMeals.map { it.imageCacheKey }.toSet()
         _imageStates.update { current ->
             current.filterKeys { it in activeKeys }
         }
-        meals.forEach { meal ->
+        sortedMeals.forEach { meal ->
             val key = meal.imageCacheKey
             val currentImg = _imageStates.value[key]
             val immediate = repository.getImmediateCachedImageState(meal)
@@ -129,10 +140,10 @@ class MealViewModel(
             }
         }
         val currentState = _mealsUiState.value
-        if (currentState !is MealsUiState.Success || currentState.meals != meals) {
-            _mealsUiState.value = MealsUiState.Success(meals)
+        if (currentState !is MealsUiState.Success || currentState.meals != sortedMeals) {
+            _mealsUiState.value = MealsUiState.Success(sortedMeals)
         }
-        meals.forEach { meal ->
+        sortedMeals.forEach { meal ->
             val existing = _imageStates.value[meal.imageCacheKey]
             if (existing == null) {
                 resolveMealImage(meal)

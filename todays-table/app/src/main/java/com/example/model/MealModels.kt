@@ -2,6 +2,8 @@ package com.example.model
 
 import android.graphics.Bitmap
 import java.security.MessageDigest
+import java.util.Calendar
+import java.util.Locale
 
 enum class ServiceFilter {
     ALL,
@@ -32,6 +34,52 @@ data class UnratedMeal(
 
     val isYellowPicnic: Boolean
         get() = tab.replace(" ", "").equals("YellowPicnic", ignoreCase = true)
+
+    /**
+     * Chronological sort key (YYYYMMDD) for upcoming delivery weeks.
+     * Meals without a future delivery week (already delivered or current-week YellowPicnic)
+     * return 0 so they stay at the top ahead of future weeks.
+     */
+    val deliveryWeekSortKey: Int
+        get() {
+            val raw = deliveryWeek?.trim().orEmpty()
+            if (raw.isEmpty()) return 0
+
+            val isoMatch = Regex("""(\d{4})-(\d{1,2})-(\d{1,2})""").find(raw)
+            if (isoMatch != null) {
+                val y = isoMatch.groupValues[1].toIntOrNull() ?: return 0
+                val m = isoMatch.groupValues[2].toIntOrNull() ?: return 0
+                val d = isoMatch.groupValues[3].toIntOrNull() ?: return 0
+                return y * 10000 + m * 100 + d
+            }
+
+            val monthMatch = Regex(
+                """\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:,\s*(\d{4}))?\b""",
+                RegexOption.IGNORE_CASE
+            ).find(raw) ?: return 0
+
+            val monthMap = mapOf(
+                "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4,
+                "may" to 5, "jun" to 6, "jul" to 7, "aug" to 8,
+                "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12
+            )
+            val month = monthMap[monthMatch.groupValues[1].lowercase(Locale.US)] ?: return 0
+            val day = monthMatch.groupValues[2].toIntOrNull() ?: return 0
+            val explicitYear = monthMatch.groupValues[3].toIntOrNull()
+            val year = if (explicitYear != null) {
+                explicitYear
+            } else {
+                val cal = Calendar.getInstance()
+                val nowYear = cal.get(Calendar.YEAR)
+                val nowMonth = cal.get(Calendar.MONTH) + 1
+                when {
+                    month - nowMonth < -6 -> nowYear + 1
+                    month - nowMonth > 6 -> nowYear - 1
+                    else -> nowYear
+                }
+            }
+            return year * 10000 + month * 100 + day
+        }
 
     /**
      * Cleans up accidental duplicated trailing phrases in sheet titles for display,
