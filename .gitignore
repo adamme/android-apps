@@ -1,0 +1,13 @@
+.DS_Store
+**/.env
+*.keystore
+*.jks
+*.apk
+*.aab
+**/local.properties
+**/.gradle/
+**/.idea/
+**/.kotlin/
+**/build/
+**/app/build/
+**/.clasp.json
