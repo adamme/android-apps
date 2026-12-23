@@ -12,7 +12,19 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -42,6 +54,17 @@ class MealRepository(private val context: Context) {
         private val RATING_KEYS = setOf(
             "rater1", "rater2", "columnc", "colc", "col_c", "columnd", "cold", "col_d"
         )
+
+        internal data class PendingSubmission(
+            val id: Long,
+            val meal: UnratedMeal
+        )
+
+        private val backgroundSubmissionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val submissionMutex = Mutex()
+        private val pendingIdCounter = AtomicLong(0L)
+        private val mutationGeneration = AtomicLong(0L)
+        private val _pendingSubmissions = MutableStateFlow<List<PendingSubmission>>(emptyList())
     }
 
     private val prefs by lazy {
@@ -111,6 +134,76 @@ class MealRepository(private val context: Context) {
         return "${cleanTab}::$cleanMeal"
     }
 
+    internal val pendingSubmissions: StateFlow<List<PendingSubmission>>
+        get() = _pendingSubmissions.asStateFlow()
+
+    fun hasPendingSubmissions(): Boolean = _pendingSubmissions.value.isNotEmpty()
+
+    fun currentMutationGeneration(): Long = mutationGeneration.get()
+
+    fun isMealPending(meal: UnratedMeal): Boolean {
+        return _pendingSubmissions.value.any { p ->
+            p.meal.tab.equals(meal.tab, ignoreCase = true) &&
+                p.meal.rowNumber == meal.rowNumber &&
+                p.meal.meal.trim().equals(meal.meal.trim(), ignoreCase = true)
+        }
+    }
+
+    internal fun excludePendingMeals(
+        meals: List<UnratedMeal>,
+        pending: List<PendingSubmission> = _pendingSubmissions.value
+    ): List<UnratedMeal> {
+        if (pending.isEmpty()) return meals
+        val remainingPending = pending.toMutableList()
+        val result = mutableListOf<UnratedMeal>()
+        for (meal in meals) {
+            var matchIdx = remainingPending.indexOfFirst { p ->
+                p.meal.tab.equals(meal.tab, ignoreCase = true) &&
+                    p.meal.rowNumber == meal.rowNumber &&
+                    p.meal.meal.trim().equals(meal.meal.trim(), ignoreCase = true)
+            }
+            if (matchIdx < 0) {
+                val normKey = normalizeTabMealKey(meal.tab, meal.meal)
+                matchIdx = remainingPending.indexOfFirst { p ->
+                    normalizeTabMealKey(p.meal.tab, p.meal.meal) == normKey
+                }
+            }
+            if (matchIdx >= 0) {
+                remainingPending.removeAt(matchIdx)
+            } else {
+                result.add(meal)
+            }
+        }
+        return result
+    }
+
+    fun enqueueRatingSubmission(
+        webAppUrl: String,
+        meal: UnratedMeal,
+        ratingRequest: RateMealRequest
+    ): Deferred<Result<Unit>> {
+        val entryId = pendingIdCounter.incrementAndGet()
+        _pendingSubmissions.update { it + PendingSubmission(id = entryId, meal = meal) }
+        mutationGeneration.incrementAndGet()
+
+        return backgroundSubmissionScope.async {
+            submissionMutex.withLock {
+                try {
+                    submitRating(webAppUrl, ratingRequest)
+                    invalidateCacheAfterRating(meal)
+                    Result.success(Unit)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                } finally {
+                    _pendingSubmissions.update { list -> list.filterNot { it.id == entryId } }
+                    mutationGeneration.incrementAndGet()
+                }
+            }
+        }
+    }
+
     fun getCachedUnratedMeals(): List<UnratedMeal>? {
         val rawJson = prefs.getString(KEY_CACHED_MEALS_JSON, null) ?: return null
         return runCatching {
@@ -143,7 +236,7 @@ class MealRepository(private val context: Context) {
                     )
                 )
             }
-            list
+            excludePendingMeals(list)
         }.getOrNull()
     }
 
@@ -177,11 +270,20 @@ class MealRepository(private val context: Context) {
     fun invalidateCacheAfterRating(ratedMeal: UnratedMeal) {
         val key = ratedMeal.imageCacheKey
         val cachedUrl = prefs.getString("$KEY_URL_CACHE_PREFIX$key", null)
-        prefs.edit()
-            .remove(KEY_CACHED_MEALS_JSON)
+        val remainingCached = getCachedUnratedMeals()?.filterNot {
+            it.tab == ratedMeal.tab && it.rowNumber == ratedMeal.rowNumber && it.meal == ratedMeal.meal
+        }
+        val editor = prefs.edit()
             .remove(KEY_LOCALLY_COMPLETED_MEALS)
             .remove("$KEY_URL_CACHE_PREFIX$key")
-            .apply()
+        if (remainingCached == null) {
+            editor.remove(KEY_CACHED_MEALS_JSON)
+        }
+        editor.apply()
+
+        if (remainingCached != null) {
+            saveCachedUnratedMeals(remainingCached)
+        }
 
         evictUrlFromCoilCache(cachedUrl)
         evictUrlFromCoilCache(ratedMeal.imageUrl)
@@ -274,6 +376,7 @@ class MealRepository(private val context: Context) {
 
     suspend fun fetchUnratedMeals(webAppUrl: String): List<UnratedMeal> =
         withContext(Dispatchers.IO) {
+            val fetchStartGen = mutationGeneration.get()
             val baseUrl = webAppUrl.trim()
             val separator = if (baseUrl.contains("?")) "&" else "?"
             val requestUrl = "${baseUrl}${separator}_ts=${System.currentTimeMillis()}"
@@ -309,8 +412,11 @@ class MealRepository(private val context: Context) {
                 appsScriptMeals
             }
 
-            saveCachedUnratedMeals(finalMeals)
-            finalMeals
+            val visibleMeals = excludePendingMeals(finalMeals)
+            if (mutationGeneration.get() == fetchStartGen) {
+                saveCachedUnratedMeals(visibleMeals)
+            }
+            visibleMeals
         }
 
     internal fun extractSpreadsheetId(urlOrId: String): String? {

@@ -24,7 +24,6 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,13 +63,12 @@ import com.example.ui.MealViewModel
 fun RatingPromptSheet(
     meal: UnratedMeal,
     imageState: MealImageState?,
-    isSubmitting: Boolean,
     submitError: String?,
     onDismiss: () -> Unit,
     onOpenRecipe: (String) -> Unit,
     onSubmitRating: (date: String, rater1: String, rater2: String, notes: String) -> Unit
 ) {
-    BackHandler(enabled = !isSubmitting) {
+    BackHandler {
         onDismiss()
     }
 
@@ -82,6 +80,7 @@ fun RatingPromptSheet(
     var rater2Choice by rememberSaveable(meal.uniqueId) { mutableStateOf("") }
     var notesInput by rememberSaveable(meal.uniqueId) { mutableStateOf("") }
     var showDatePicker by rememberSaveable { mutableStateOf(false) }
+    var hasSubmitted by remember(meal.uniqueId, submitError) { mutableStateOf(false) }
 
     if (showDatePicker) {
         val datePickerState = rememberDatePickerState()
@@ -110,15 +109,13 @@ fun RatingPromptSheet(
         }
     }
 
-    val canSubmit = !isSubmitting &&
+    val canSubmit = !hasSubmitted &&
         dateInput.isNotBlank() &&
         rater1Choice.isNotBlank() &&
         rater2Choice.isNotBlank()
 
     ModalBottomSheet(
-        onDismissRequest = {
-            if (!isSubmitting) onDismiss()
-        },
+        onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
@@ -333,7 +330,6 @@ fun RatingPromptSheet(
                     onValueChange = { notesInput = it },
                     label = { Text(stringResource(R.string.label_notes_optional)) },
                     placeholder = { Text(stringResource(R.string.placeholder_notes)) },
-                    enabled = !isSubmitting,
                     minLines = 2,
                     maxLines = 4,
                     shape = RoundedCornerShape(14.dp),
@@ -359,7 +355,10 @@ fun RatingPromptSheet(
 
                 Button(
                     onClick = {
-                        onSubmitRating(dateInput, rater1Choice, rater2Choice, notesInput.trim())
+                        if (!hasSubmitted) {
+                            hasSubmitted = true
+                            onSubmitRating(dateInput, rater1Choice, rater2Choice, notesInput.trim())
+                        }
                     },
                     enabled = canSubmit,
                     shape = RoundedCornerShape(16.dp),
@@ -368,29 +367,16 @@ fun RatingPromptSheet(
                         .fillMaxWidth()
                         .testTag("submit_rating_button")
                 ) {
-                    if (isSubmitting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.5.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = stringResource(R.string.action_submitting_rating),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(R.string.action_submit_rating),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_submit_rating),
+                        style = MaterialTheme.typography.titleMedium
+                    )
                 }
             }
         }

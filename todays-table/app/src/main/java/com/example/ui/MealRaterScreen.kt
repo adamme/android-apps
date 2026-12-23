@@ -80,6 +80,7 @@ import com.example.R
 import com.example.model.MealImageState
 import com.example.model.MealsUiState
 import com.example.model.ServiceFilter
+import com.example.model.StatusBanner
 import com.example.model.UnratedMeal
 import com.example.ui.components.RatingPromptSheet
 import com.example.ui.components.UnratedMealCard
@@ -99,7 +100,6 @@ fun MealRaterScreen(
     val serviceFilter by viewModel.serviceFilter.collectAsStateWithLifecycle()
     val imageStates by viewModel.imageStates.collectAsStateWithLifecycle()
     val selectedMeal by viewModel.selectedMeal.collectAsStateWithLifecycle()
-    val isSubmitting by viewModel.isSubmitting.collectAsStateWithLifecycle()
     val submitError by viewModel.submitError.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val webAppUrl by viewModel.webAppUrl.collectAsStateWithLifecycle()
@@ -107,12 +107,9 @@ fun MealRaterScreen(
     val appsScriptOmitsColumnE by viewModel.appsScriptOmitsColumnE.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
 
-    // Auto-dismiss the green status notification banner after 1 second
-    LaunchedEffect(statusBanner) {
-        if (!statusBanner.isNullOrBlank()) {
-            delay(1_000L)
-            viewModel.dismissStatusBanner()
-        }
+    var lastVisibleBanner by remember { mutableStateOf<StatusBanner?>(null) }
+    if (statusBanner != null) {
+        lastVisibleBanner = statusBanner
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -154,7 +151,6 @@ fun MealRaterScreen(
         RatingPromptSheet(
             meal = meal,
             imageState = imageStates[meal.imageCacheKey],
-            isSubmitting = isSubmitting,
             submitError = submitError,
             onDismiss = { viewModel.selectMealForRating(null) },
             onOpenRecipe = openRecipeSafe,
@@ -226,21 +222,41 @@ fun MealRaterScreen(
             }
 
             AnimatedVisibility(
-                visible = !statusBanner.isNullOrBlank(),
+                visible = statusBanner != null,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
+                val displayBanner = statusBanner ?: lastVisibleBanner
+                val isErrorBanner = displayBanner?.isError == true
+                val containerColor = if (isErrorBanner) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                }
+                val borderColor = if (isErrorBanner) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
+                } else {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)
+                }
+                val iconTint = if (isErrorBanner) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.secondary
+                }
+                val textColor = if (isErrorBanner) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                }
+
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                         .testTag("status_banner"),
                     shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)
-                    )
+                    color = containerColor,
+                    border = BorderStroke(1.dp, borderColor)
                 ) {
                     Row(
                         modifier = Modifier
@@ -255,21 +271,22 @@ fun MealRaterScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CheckCircle,
+                                imageVector = if (isErrorBanner) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary
+                                tint = iconTint
                             )
                             Text(
-                                text = statusBanner.orEmpty(),
+                                text = displayBanner?.message.orEmpty(),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                color = textColor
                             )
                         }
                         IconButton(onClick = viewModel::dismissStatusBanner) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = stringResource(R.string.action_cancel),
+                                tint = textColor,
                                 modifier = Modifier.size(18.dp)
                             )
                         }

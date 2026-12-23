@@ -11,11 +11,13 @@ import com.example.model.MealImageState
 import com.example.model.MealsUiState
 import com.example.model.RateMealRequest
 import com.example.model.ServiceFilter
+import com.example.model.StatusBanner
 import com.example.model.UnratedMeal
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,15 +54,14 @@ class MealViewModel(
     private val _selectedMeal = MutableStateFlow<UnratedMeal?>(null)
     val selectedMeal: StateFlow<UnratedMeal?> = _selectedMeal.asStateFlow()
 
-    private val _isSubmitting = MutableStateFlow(false)
-    val isSubmitting: StateFlow<Boolean> = _isSubmitting.asStateFlow()
-
     private val _submitError = MutableStateFlow<String?>(null)
     val submitError: StateFlow<String?> = _submitError.asStateFlow()
 
-    private val _statusBanner = MutableStateFlow<String?>(null)
-    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+    private val _statusBanner = MutableStateFlow<StatusBanner?>(null)
+    val statusBanner: StateFlow<StatusBanner?> = _statusBanner.asStateFlow()
+    private val bannerIdCounter = AtomicLong(0L)
     private var statusBannerDismissJob: Job? = null
+    private var postSubmitSyncJob: Job? = null
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
@@ -91,9 +92,11 @@ class MealViewModel(
      * Called only while the app is open and visible in the foreground.
      */
     suspend fun syncSheetWhileForeground() {
-        if (_isSubmitting.value) return
+        if (repository.hasPendingSubmissions()) return
         try {
+            val startGen = repository.currentMutationGeneration()
             val latestMeals = repository.fetchUnratedMeals(_webAppUrl.value)
+            if (repository.currentMutationGeneration() != startGen) return
             _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
             applyMealsUpdate(latestMeals)
         } catch (e: CancellationException) {
@@ -114,7 +117,7 @@ class MealViewModel(
     }
 
     private fun applyMealsUpdate(meals: List<UnratedMeal>) {
-        val sortedMeals = sortMealsByUpcomingWeek(meals)
+        val sortedMeals = sortMealsByUpcomingWeek(repository.excludePendingMeals(meals))
         val activeKeys = sortedMeals.map { it.imageCacheKey }.toSet()
         _imageStates.update { current ->
             current.filterKeys { it in activeKeys }
@@ -165,11 +168,28 @@ class MealViewModel(
 
     private fun showTemporaryStatusBanner(message: String, durationMs: Long = 1_000L) {
         statusBannerDismissJob?.cancel()
-        _statusBanner.value = message
+        val banner = StatusBanner(
+            id = bannerIdCounter.incrementAndGet(),
+            message = message,
+            isError = false
+        )
+        _statusBanner.value = banner
         statusBannerDismissJob = viewModelScope.launch {
             delay(durationMs)
-            _statusBanner.value = null
+            if (_statusBanner.value?.id == banner.id) {
+                _statusBanner.value = null
+            }
         }
+    }
+
+    private fun showErrorStatusBanner(message: String) {
+        statusBannerDismissJob?.cancel()
+        statusBannerDismissJob = null
+        _statusBanner.value = StatusBanner(
+            id = bannerIdCounter.incrementAndGet(),
+            message = message,
+            isError = true
+        )
     }
 
     fun updateUrls(
@@ -198,9 +218,19 @@ class MealViewModel(
             _isRefreshing.value = true
             try {
                 repository.clearLocallyCompletedMeals()
+                val startGen = repository.currentMutationGeneration()
                 val meals = repository.fetchUnratedMeals(_webAppUrl.value)
-                _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
-                applyMealsUpdate(meals)
+                if (repository.currentMutationGeneration() == startGen) {
+                    _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
+                    applyMealsUpdate(meals)
+                } else if (!repository.hasPendingSubmissions()) {
+                    val freshGen = repository.currentMutationGeneration()
+                    val freshMeals = repository.fetchUnratedMeals(_webAppUrl.value)
+                    if (repository.currentMutationGeneration() == freshGen) {
+                        _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
+                        applyMealsUpdate(freshMeals)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -223,9 +253,19 @@ class MealViewModel(
             }
             try {
                 repository.clearLocallyCompletedMeals()
+                val startGen = repository.currentMutationGeneration()
                 val meals = repository.fetchUnratedMeals(_webAppUrl.value)
-                _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
-                applyMealsUpdate(meals)
+                if (repository.currentMutationGeneration() == startGen) {
+                    _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
+                    applyMealsUpdate(meals)
+                } else if (!repository.hasPendingSubmissions()) {
+                    val freshGen = repository.currentMutationGeneration()
+                    val freshMeals = repository.fetchUnratedMeals(_webAppUrl.value)
+                    if (repository.currentMutationGeneration() == freshGen) {
+                        _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
+                        applyMealsUpdate(freshMeals)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -278,7 +318,6 @@ class MealViewModel(
         rater2Choice: String,
         notes: String = ""
     ) {
-        if (_isSubmitting.value) return
         val trimmedDate = dateString.trim()
         if (trimmedDate.isBlank()) {
             _submitError.value = "Please select a valid date."
@@ -288,49 +327,85 @@ class MealViewModel(
             _submitError.value = "Please select a rating (1–10 or '-') for both Rater 1 and Rater 2."
             return
         }
+        if (repository.isMealPending(meal)) {
+            _selectedMeal.value = null
+            return
+        }
+
+        val request = RateMealRequest(
+            tab = meal.tab,
+            rowNumber = meal.rowNumber,
+            meal = meal.meal,
+            date = trimmedDate,
+            rater1 = rater1Choice,
+            rater2 = rater2Choice,
+            notes = notes.trim()
+        )
+
+        // Hide popup immediately and optimistically remove meal from the visible queue
+        _submitError.value = null
+        _selectedMeal.value = null
+        postSubmitSyncJob?.cancel()
+
+        val submissionDeferred = repository.enqueueRatingSubmission(
+            webAppUrl = _webAppUrl.value,
+            meal = meal,
+            ratingRequest = request
+        )
+
+        val currentState = _mealsUiState.value
+        if (currentState is MealsUiState.Success) {
+            val remaining = currentState.meals.filterNot {
+                it.tab == meal.tab && it.rowNumber == meal.rowNumber && it.meal == meal.meal
+            }
+            _mealsUiState.value = MealsUiState.Success(remaining)
+            repository.saveCachedUnratedMeals(remaining)
+        }
 
         viewModelScope.launch {
-            _isSubmitting.value = true
-            _submitError.value = null
-            try {
-                val request = RateMealRequest(
-                    tab = meal.tab,
-                    rowNumber = meal.rowNumber,
-                    meal = meal.meal,
-                    date = trimmedDate,
-                    rater1 = rater1Choice,
-                    rater2 = rater2Choice,
-                    notes = notes.trim()
-                )
-                repository.submitRating(_webAppUrl.value, request)
-
-                repository.invalidateCacheAfterRating(meal)
-                _imageStates.update { current -> current - meal.imageCacheKey }
-
-                _selectedMeal.value = null
-                _isSubmitting.value = false
-                showTemporaryStatusBanner("Saved “${meal.displayMealName}” (${meal.tab})", 1_000L)
-
-                val currentState = _mealsUiState.value
-                if (currentState is MealsUiState.Success) {
-                    val remaining = currentState.meals.filterNot {
-                        it.tab == meal.tab && it.rowNumber == meal.rowNumber && it.meal == meal.meal
+            val result = submissionDeferred.await()
+            result.fold(
+                onSuccess = {
+                    val remainingMeals = (_mealsUiState.value as? MealsUiState.Success)?.meals.orEmpty()
+                    if (remainingMeals.none { it.imageCacheKey == meal.imageCacheKey }) {
+                        _imageStates.update { current -> current - meal.imageCacheKey }
                     }
-                    _mealsUiState.value = MealsUiState.Success(remaining)
-                    repository.saveCachedUnratedMeals(remaining)
-                }
+                    showTemporaryStatusBanner("Saved “${meal.displayMealName}” (${meal.tab})", 1_000L)
 
-                // Refresh immediately and after row movement settles
-                syncSheetWhileForeground()
-                delay(1_800L)
-                syncSheetWhileForeground()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to submit meal rating", e)
-                _isSubmitting.value = false
-                _submitError.value = e.localizedMessage ?: "Failed to save rating to Google Sheet."
+                    if (!repository.hasPendingSubmissions()) {
+                        postSubmitSyncJob?.cancel()
+                        postSubmitSyncJob = viewModelScope.launch {
+                            // Refresh immediately and after row movement settles
+                            syncSheetWhileForeground()
+                            delay(1_800L)
+                            syncSheetWhileForeground()
+                        }
+                    }
+                },
+                onFailure = { error ->
+                    Log.e(TAG, "Failed to submit meal rating", error)
+                    restoreMealAfterFailedSubmission(meal)
+                    val detail = error.localizedMessage ?: "Failed to save rating to Google Sheet."
+                    showErrorStatusBanner("Couldn’t save “${meal.displayMealName}”: $detail")
+                }
+            )
+        }
+    }
+
+    private fun restoreMealAfterFailedSubmission(meal: UnratedMeal) {
+        val currentState = _mealsUiState.value
+        if (currentState is MealsUiState.Success) {
+            val alreadyPresent = currentState.meals.any {
+                it.tab == meal.tab && it.rowNumber == meal.rowNumber && it.meal == meal.meal
             }
+            if (!alreadyPresent) {
+                val restored = sortMealsByUpcomingWeek(currentState.meals + meal)
+                _mealsUiState.value = MealsUiState.Success(restored)
+                repository.saveCachedUnratedMeals(restored)
+            }
+        }
+        if (_imageStates.value[meal.imageCacheKey] == null) {
+            resolveMealImage(meal)
         }
     }
 

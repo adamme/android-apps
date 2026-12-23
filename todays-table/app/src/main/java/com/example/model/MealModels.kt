@@ -113,6 +113,12 @@ data class RateMealRequest(
     val notes: String = ""
 )
 
+data class StatusBanner(
+    val id: Long,
+    val message: String,
+    val isError: Boolean = false
+)
+
 sealed interface MealImageState {
     data object GenericPlated : MealImageState
     data object SearchingOnline : MealImageState

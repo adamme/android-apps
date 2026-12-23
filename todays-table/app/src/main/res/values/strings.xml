@@ -19,7 +19,6 @@
     <string name="label_notes_optional">Notes (Optional)</string>
     <string name="placeholder_notes">Add any thoughts or tweaks for next time…</string>
     <string name="action_submit_rating">Save Rating to Sheet</string>
-    <string name="action_submitting_rating">Saving to Google Sheet…</string>
     <string name="action_cancel">Cancel</string>
     <string name="empty_queue_title">All Caught Up!</string>
     <string name="empty_queue_subtitle">Every meal in your HelloFresh and YellowPicnic tabs has been rated and sorted.</string>
