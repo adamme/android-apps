@@ -7,6 +7,7 @@ import coil.memory.MemoryCache
 import com.example.BuildConfig
 import com.example.model.MealImageState
 import com.example.model.RateMealRequest
+import com.example.model.RaterNames
 import com.example.model.UnratedMeal
 import java.io.IOException
 import java.net.URLEncoder
@@ -40,11 +41,17 @@ class MealRepository(private val context: Context) {
             get() = BuildConfig.DEFAULT_WEB_APP_URL
         val DEFAULT_GOOGLE_SHEET_URL: String
             get() = BuildConfig.DEFAULT_GOOGLE_SHEET_URL
+        val DEFAULT_RATER1_NAME: String
+            get() = BuildConfig.DEFAULT_RATER1_NAME.trim().ifBlank { "Rater 1" }
+        val DEFAULT_RATER2_NAME: String
+            get() = BuildConfig.DEFAULT_RATER2_NAME.trim().ifBlank { "Rater 2" }
 
         private const val PREFS_NAME = "meal_rater_prefs"
         private const val KEY_WEB_APP_URL = "web_app_url"
         private const val KEY_GOOGLE_SHEET_URL = "google_sheet_url"
         private const val KEY_CACHED_MEALS_JSON = "cached_unrated_meals_v7"
+        private const val KEY_CACHED_RATER1_NAME = "cached_rater1_name_v1"
+        private const val KEY_CACHED_RATER2_NAME = "cached_rater2_name_v1"
         private const val KEY_URL_CACHE_PREFIX = "hf_img_url_v6_"
         private const val KEY_LOCALLY_COMPLETED_MEALS = "locally_completed_meals_v1"
 
@@ -92,6 +99,28 @@ class MealRepository(private val context: Context) {
     var lastAppsScriptIncludedColumnE: Boolean = false
         private set
 
+    fun getCachedRaterNames(): RaterNames {
+        val rater1 = prefs.getString(KEY_CACHED_RATER1_NAME, null)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_RATER1_NAME
+        val rater2 = prefs.getString(KEY_CACHED_RATER2_NAME, null)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_RATER2_NAME
+        return RaterNames(rater1 = rater1, rater2 = rater2)
+    }
+
+    private fun saveRaterNames(rater1: String?, rater2: String?) {
+        val clean1 = rater1?.trim()?.takeIf { it.isNotBlank() }
+        val clean2 = rater2?.trim()?.takeIf { it.isNotBlank() }
+        if (clean1 == null && clean2 == null) return
+        val editor = prefs.edit()
+        if (clean1 != null) editor.putString(KEY_CACHED_RATER1_NAME, clean1)
+        if (clean2 != null) editor.putString(KEY_CACHED_RATER2_NAME, clean2)
+        editor.apply()
+    }
+
     fun getSavedWebAppUrl(): String {
         return prefs.getString(KEY_WEB_APP_URL, DEFAULT_WEB_APP_URL)
             ?.takeIf { it.isNotBlank() }
@@ -107,6 +136,8 @@ class MealRepository(private val context: Context) {
         prefs.edit()
             .putString(KEY_WEB_APP_URL, trimmed.ifBlank { DEFAULT_WEB_APP_URL })
             .remove(KEY_CACHED_MEALS_JSON)
+            .remove(KEY_CACHED_RATER1_NAME)
+            .remove(KEY_CACHED_RATER2_NAME)
             .apply()
     }
 
@@ -121,6 +152,8 @@ class MealRepository(private val context: Context) {
         prefs.edit()
             .putString(KEY_GOOGLE_SHEET_URL, url.trim())
             .remove(KEY_CACHED_MEALS_JSON)
+            .remove(KEY_CACHED_RATER1_NAME)
+            .remove(KEY_CACHED_RATER2_NAME)
             .apply()
     }
 
@@ -219,6 +252,8 @@ class MealRepository(private val context: Context) {
                 val rawImageUrl = obj.optString("imageUrl", "").trim().takeIf { it.isNotBlank() }
                 val rawRecipeUrl = obj.optString("recipeUrl", "").trim().takeIf { it.isNotBlank() }
                 val deliveryWeek = obj.optString("deliveryWeek", "").trim().takeIf { it.isNotBlank() }
+                val rater1Name = obj.optString("rater1Name", "").trim().takeIf { it.isNotBlank() }
+                val rater2Name = obj.optString("rater2Name", "").trim().takeIf { it.isNotBlank() }
                 val resolvedImageUrl = if (isYellowPicnic) {
                     rawImageUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
                         ?: rawRecipeUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
@@ -232,7 +267,9 @@ class MealRepository(private val context: Context) {
                         meal = mealName,
                         recipeUrl = rawRecipeUrl?.takeUnless { isYellowPicnic && isYellowPicnicProductImageUrl(it) },
                         imageUrl = resolvedImageUrl,
-                        deliveryWeek = deliveryWeek
+                        deliveryWeek = deliveryWeek,
+                        rater1Name = rater1Name,
+                        rater2Name = rater2Name
                     )
                 )
             }
@@ -259,6 +296,8 @@ class MealRepository(private val context: Context) {
                             }
                         )
                         put("deliveryWeek", meal.deliveryWeek.orEmpty())
+                        put("rater1Name", meal.rater1Name.orEmpty())
+                        put("rater2Name", meal.rater2Name.orEmpty())
                     }
                 )
             }
@@ -448,16 +487,39 @@ class MealRepository(private val context: Context) {
             val gid = gidByTab[normTab]
             val csvText = fetchTabCsv(spreadsheetId, tab, gid)
             if (!csvText.isNullOrBlank()) {
-                csvRowsByTab[normTab] = parseCsv(csvText)
+                val parsedRows = parseCsv(csvText)
+                csvRowsByTab[normTab] = parsedRows
+                val headerRow = parsedRows.firstOrNull()
+                if (headerRow != null) {
+                    val colC = headerRow.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+                    val colD = headerRow.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+                    saveRaterNames(colC, colD)
+                }
             }
         }
 
         if (csvRowsByTab.isEmpty()) return candidates
 
-        return candidates.filter { meal ->
+        return candidates.mapNotNull { meal ->
             val normTab = meal.tab.replace(" ", "").lowercase(Locale.US)
-            val rows = csvRowsByTab[normTab] ?: return@filter true
-            !isMealCompletedInCsvRows(rows, meal.rowNumber, meal.meal)
+            val rows = csvRowsByTab[normTab] ?: return@mapNotNull meal
+            if (isMealCompletedInCsvRows(rows, meal.rowNumber, meal.meal)) {
+                null
+            } else {
+                val headerRow = rows.firstOrNull()
+                val csvRater1 = headerRow?.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+                val csvRater2 = headerRow?.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+                if (meal.rater1Name.isNullOrBlank() && csvRater1 != null ||
+                    meal.rater2Name.isNullOrBlank() && csvRater2 != null
+                ) {
+                    meal.copy(
+                        rater1Name = meal.rater1Name ?: csvRater1,
+                        rater2Name = meal.rater2Name ?: csvRater2
+                    )
+                } else {
+                    meal
+                }
+            }
         }
     }
 
@@ -624,7 +686,17 @@ class MealRepository(private val context: Context) {
             }
         }
 
-        val mealsArray = root.optJSONArray("meals") ?: return emptyList()
+        val topRater1 = extractOptionalJsonString(root, "rater1Name")
+            ?: root.optJSONArray("raters")?.optString(0)?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val topRater2 = extractOptionalJsonString(root, "rater2Name")
+            ?: root.optJSONArray("raters")?.optString(1)?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        var resolvedTopRater1 = topRater1
+        var resolvedTopRater2 = topRater2
+
+        val mealsArray = root.optJSONArray("meals") ?: run {
+            saveRaterNames(resolvedTopRater1, resolvedTopRater2)
+            return emptyList()
+        }
         val result = mutableListOf<UnratedMeal>()
         var sawColumnEField = false
 
@@ -644,12 +716,13 @@ class MealRepository(private val context: Context) {
             val tab = item.optString("tab", "HelloFresh").trim().ifBlank { "HelloFresh" }
             val isYellowPicnic = tab.replace(" ", "").equals("YellowPicnic", ignoreCase = true)
             val rowNumber = item.optInt("rowNumber", i + 2)
-            val rawRecipeUrl = item.optString("recipeUrl", "").trim()
-                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-            val rawImageUrl = item.optString("imageUrl", "").trim()
-                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-            val deliveryWeek = item.optString("deliveryWeek", "").trim()
-                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            val rawRecipeUrl = extractOptionalJsonString(item, "recipeUrl")
+            val rawImageUrl = extractOptionalJsonString(item, "imageUrl")
+            val deliveryWeek = extractOptionalJsonString(item, "deliveryWeek")
+            val itemRater1 = extractOptionalJsonString(item, "rater1Name") ?: topRater1
+            val itemRater2 = extractOptionalJsonString(item, "rater2Name") ?: topRater2
+            if (resolvedTopRater1 == null && itemRater1 != null) resolvedTopRater1 = itemRater1
+            if (resolvedTopRater2 == null && itemRater2 != null) resolvedTopRater2 = itemRater2
 
             val imageUrl = if (isYellowPicnic) {
                 rawImageUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
@@ -666,13 +739,22 @@ class MealRepository(private val context: Context) {
                     meal = mealName,
                     recipeUrl = recipeUrl,
                     imageUrl = imageUrl,
-                    deliveryWeek = deliveryWeek
+                    deliveryWeek = deliveryWeek,
+                    rater1Name = itemRater1,
+                    rater2Name = itemRater2
                 )
             )
         }
 
+        saveRaterNames(resolvedTopRater1, resolvedTopRater2)
         lastAppsScriptIncludedColumnE = sawColumnEField
         return result
+    }
+
+    private fun extractOptionalJsonString(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key, "").trim()
+            .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
     }
 
     private fun jsonItemContainsColumnEKey(item: JSONObject): Boolean {
@@ -731,21 +813,27 @@ class MealRepository(private val context: Context) {
             val rater1Int = ratingRequest.rater1.trim().toIntOrNull()
             val rater2Int = ratingRequest.rater2.trim().toIntOrNull()
 
+            val rater1Value: Any = rater1Int ?: ratingRequest.rater1.trim().ifBlank { "-" }
+            val rater2Value: Any = rater2Int ?: ratingRequest.rater2.trim().ifBlank { "-" }
+            val reservedKeys = setOf("tab", "rownumber", "meal", "date", "rater1", "rater2", "notes")
+
             val payload = JSONObject().apply {
                 put("tab", ratingRequest.tab)
                 put("rowNumber", ratingRequest.rowNumber)
                 put("meal", ratingRequest.meal)
                 put("date", ratingRequest.date)
-                if (rater1Int != null) {
-                    put("rater1", rater1Int)
-                } else {
-                    put("rater1", ratingRequest.rater1.trim().ifBlank { "-" })
+                put("rater1", rater1Value)
+                put("rater2", rater2Value)
+
+                val rater1Alias = ratingRequest.rater1Name.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                val rater2Alias = ratingRequest.rater2Name.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                if (rater1Alias.isNotEmpty() && rater1Alias !in reservedKeys) {
+                    put(rater1Alias, rater1Value)
                 }
-                if (rater2Int != null) {
-                    put("rater2", rater2Int)
-                } else {
-                    put("rater2", ratingRequest.rater2.trim().ifBlank { "-" })
+                if (rater2Alias.isNotEmpty() && rater2Alias !in reservedKeys && rater2Alias != rater1Alias) {
+                    put(rater2Alias, rater2Value)
                 }
+
                 val trimmedNotes = ratingRequest.notes.trim()
                 if (trimmedNotes.isNotEmpty()) {
                     put("notes", trimmedNotes)

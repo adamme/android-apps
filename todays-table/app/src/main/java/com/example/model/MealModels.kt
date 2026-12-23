@@ -16,7 +16,9 @@ data class UnratedMeal(
     val meal: String,
     val recipeUrl: String? = null,
     val imageUrl: String? = null,
-    val deliveryWeek: String? = null
+    val deliveryWeek: String? = null,
+    val rater1Name: String? = null,
+    val rater2Name: String? = null
 ) {
     val uniqueId: String
         get() = "${tab}_${rowNumber}_${meal.hashCode()}"
@@ -103,6 +105,24 @@ data class UnratedMeal(
         }
 }
 
+data class RaterNames(
+    val rater1: String,
+    val rater2: String
+) {
+    companion object {
+        fun formatRatingLabel(raterName: String): String {
+            val trimmed = raterName.trim()
+            if (trimmed.isEmpty()) return "Rating"
+            if (trimmed.contains("rating", ignoreCase = true)) return trimmed
+            return if (trimmed.endsWith("'s", ignoreCase = true) || trimmed.endsWith("\u2019s", ignoreCase = true)) {
+                "$trimmed Rating"
+            } else {
+                "$trimmed\u2019s Rating"
+            }
+        }
+    }
+}
+
 data class RateMealRequest(
     val tab: String,
     val rowNumber: Int,
@@ -110,6 +130,8 @@ data class RateMealRequest(
     val date: String,
     val rater1: String,
     val rater2: String,
+    val rater1Name: String = "",
+    val rater2Name: String = "",
     val notes: String = ""
 )
 

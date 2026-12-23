@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.MealImageState
+import com.example.model.RaterNames
 import com.example.model.UnratedMeal
 import com.example.ui.MealViewModel
 
@@ -63,6 +64,8 @@ import com.example.ui.MealViewModel
 fun RatingPromptSheet(
     meal: UnratedMeal,
     imageState: MealImageState?,
+    rater1Name: String,
+    rater2Name: String,
     submitError: String?,
     onDismiss: () -> Unit,
     onOpenRecipe: (String) -> Unit,
@@ -312,14 +315,14 @@ fun RatingPromptSheet(
                 }
 
                 ScoreSelectorSection(
-                    label = stringResource(R.string.label_rater1_score),
+                    label = RaterNames.formatRatingLabel(rater1Name),
                     selectedChoice = rater1Choice,
                     onChoiceSelected = { rater1Choice = it },
                     tagPrefix = "rater1_score"
                 )
 
                 ScoreSelectorSection(
-                    label = stringResource(R.string.label_rater2_score),
+                    label = RaterNames.formatRatingLabel(rater2Name),
                     selectedChoice = rater2Choice,
                     onChoiceSelected = { rater2Choice = it },
                     tagPrefix = "rater2_score"

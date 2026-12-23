@@ -1,3 +1,5 @@
 sdk.dir=/path/to/Android/sdk
 DEFAULT_WEB_APP_URL=https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec
 DEFAULT_GOOGLE_SHEET_URL=https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit?gid=0#gid=0
+DEFAULT_RATER1_NAME=Rater 1
+DEFAULT_RATER2_NAME=Rater 2

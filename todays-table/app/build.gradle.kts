@@ -42,6 +42,16 @@ android {
             "DEFAULT_GOOGLE_SHEET_URL",
             "\"${resolveLocalConfig("DEFAULT_GOOGLE_SHEET_URL", "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit?gid=0#gid=0")}\""
         )
+        buildConfigField(
+            "String",
+            "DEFAULT_RATER1_NAME",
+            "\"${resolveLocalConfig("DEFAULT_RATER1_NAME", "Rater 1")}\""
+        )
+        buildConfigField(
+            "String",
+            "DEFAULT_RATER2_NAME",
+            "\"${resolveLocalConfig("DEFAULT_RATER2_NAME", "Rater 2")}\""
+        )
 
         vectorDrawables {
             useSupportLibrary = true

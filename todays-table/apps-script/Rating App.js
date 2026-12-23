@@ -49,15 +49,22 @@ function isRowRatedOrComplete(row) {
 }
 
 // GET: Returns a single unified list of unrated meals across HelloFresh & YellowPicnic
+// along with the dynamic rater names from Row 1 Columns C & D.
 function doGet(e) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const allUnratedMeals = [];
+  let rater1Name = null;
+  let rater2Name = null;
 
   for (const tabName of TABS) {
     const sheet = getSheetForTab(ss, tabName);
     if (!sheet) continue;
 
     const lastRow = sheet.getLastRow();
+    const tabRaters = lastRow >= 1 ? getTabRaterNames(sheet) : { rater1Name: null, rater2Name: null };
+    if (!rater1Name && tabRaters.rater1Name) rater1Name = tabRaters.rater1Name;
+    if (!rater2Name && tabRaters.rater2Name) rater2Name = tabRaters.rater2Name;
+
     if (lastRow < 2) continue;
 
     const maxRows = lastRow - 1;
@@ -101,12 +108,28 @@ function doGet(e) {
         recipeUrl: isDirectImageLink ? null : (linkUrl || null),
         imageUrl: imageUrl,
         deliveryWeek: deliveryWeek,
+        rater1Name: tabRaters.rater1Name,
+        rater2Name: tabRaters.rater2Name,
         average: ""
       });
     }
   }
 
-  return jsonResponse({ meals: allUnratedMeals });
+  return jsonResponse({
+    rater1Name: rater1Name,
+    rater2Name: rater2Name,
+    meals: allUnratedMeals
+  });
+}
+
+function getTabRaterNames(sheet) {
+  const headers = sheet.getRange(1, 3, 1, 2).getDisplayValues()[0];
+  const colC = (headers[0] || "").toString().trim();
+  const colD = (headers[1] || "").toString().trim();
+  return {
+    rater1Name: colC || null,
+    rater2Name: colD || null
+  };
 }
 
 function formatDeliveryWeekLabel(rawNote) {
@@ -171,8 +194,18 @@ function doPost(e) {
     // 1. Write Date (Col A), Rater1 (Col C), Rater2 (Col D) preserving Col B hyperlink & Col E formula
     sheet.getRange(targetRow, 1).setValue(date);
 
-    const rater1Str = (rater1 !== undefined && rater1 !== null) ? String(rater1).trim() : "";
-    const rater2Str = (rater2 !== undefined && rater2 !== null) ? String(rater2).trim() : "";
+    const tabRaters = getTabRaterNames(sheet);
+    const rater1Key = tabRaters.rater1Name ? tabRaters.rater1Name.toLowerCase().replace(/[^a-z0-9]/g, "") : "";
+    const rater2Key = tabRaters.rater2Name ? tabRaters.rater2Name.toLowerCase().replace(/[^a-z0-9]/g, "") : "";
+    const resolvedRater1 = (rater1 !== undefined && rater1 !== null)
+      ? rater1
+      : (rater1Key && body[rater1Key] !== undefined ? body[rater1Key] : "");
+    const resolvedRater2 = (rater2 !== undefined && rater2 !== null)
+      ? rater2
+      : (rater2Key && body[rater2Key] !== undefined ? body[rater2Key] : "");
+
+    const rater1Str = (resolvedRater1 !== undefined && resolvedRater1 !== null) ? String(resolvedRater1).trim() : "";
+    const rater2Str = (resolvedRater2 !== undefined && resolvedRater2 !== null) ? String(resolvedRater2).trim() : "";
     const rater1Num = Number(rater1Str);
     const rater2Num = Number(rater2Str);
     const hasRater1Num = rater1Str !== "" && rater1Str !== "-" && !isNaN(rater1Num);

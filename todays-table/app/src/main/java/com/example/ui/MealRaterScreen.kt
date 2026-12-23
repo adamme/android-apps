@@ -100,6 +100,7 @@ fun MealRaterScreen(
     val serviceFilter by viewModel.serviceFilter.collectAsStateWithLifecycle()
     val imageStates by viewModel.imageStates.collectAsStateWithLifecycle()
     val selectedMeal by viewModel.selectedMeal.collectAsStateWithLifecycle()
+    val raterNames by viewModel.raterNames.collectAsStateWithLifecycle()
     val submitError by viewModel.submitError.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val webAppUrl by viewModel.webAppUrl.collectAsStateWithLifecycle()
@@ -151,6 +152,8 @@ fun MealRaterScreen(
         RatingPromptSheet(
             meal = meal,
             imageState = imageStates[meal.imageCacheKey],
+            rater1Name = meal.rater1Name?.takeIf { it.isNotBlank() } ?: raterNames.rater1,
+            rater2Name = meal.rater2Name?.takeIf { it.isNotBlank() } ?: raterNames.rater2,
             submitError = submitError,
             onDismiss = { viewModel.selectMealForRating(null) },
             onOpenRecipe = openRecipeSafe,

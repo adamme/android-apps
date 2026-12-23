@@ -10,6 +10,7 @@ import com.example.data.MealRepository
 import com.example.model.MealImageState
 import com.example.model.MealsUiState
 import com.example.model.RateMealRequest
+import com.example.model.RaterNames
 import com.example.model.ServiceFilter
 import com.example.model.StatusBanner
 import com.example.model.UnratedMeal
@@ -53,6 +54,9 @@ class MealViewModel(
 
     private val _selectedMeal = MutableStateFlow<UnratedMeal?>(null)
     val selectedMeal: StateFlow<UnratedMeal?> = _selectedMeal.asStateFlow()
+
+    private val _raterNames = MutableStateFlow(repository.getCachedRaterNames())
+    val raterNames: StateFlow<RaterNames> = _raterNames.asStateFlow()
 
     private val _submitError = MutableStateFlow<String?>(null)
     val submitError: StateFlow<String?> = _submitError.asStateFlow()
@@ -117,6 +121,7 @@ class MealViewModel(
     }
 
     private fun applyMealsUpdate(meals: List<UnratedMeal>) {
+        _raterNames.value = repository.getCachedRaterNames()
         val sortedMeals = sortMealsByUpcomingWeek(repository.excludePendingMeals(meals))
         val activeKeys = sortedMeals.map { it.imageCacheKey }.toSet()
         _imageStates.update { current ->
@@ -323,8 +328,11 @@ class MealViewModel(
             _submitError.value = "Please select a valid date."
             return
         }
+        val effectiveRater1Name = meal.rater1Name?.takeIf { it.isNotBlank() } ?: _raterNames.value.rater1
+        val effectiveRater2Name = meal.rater2Name?.takeIf { it.isNotBlank() } ?: _raterNames.value.rater2
+
         if (rater1Choice.isBlank() || rater2Choice.isBlank()) {
-            _submitError.value = "Please select a rating (1–10 or '-') for both Rater 1 and Rater 2."
+            _submitError.value = "Please select a rating (1–10 or '-') for both $effectiveRater1Name and $effectiveRater2Name."
             return
         }
         if (repository.isMealPending(meal)) {
@@ -339,6 +347,8 @@ class MealViewModel(
             date = trimmedDate,
             rater1 = rater1Choice,
             rater2 = rater2Choice,
+            rater1Name = effectiveRater1Name,
+            rater2Name = effectiveRater2Name,
             notes = notes.trim()
         )
 

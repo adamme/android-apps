@@ -14,8 +14,6 @@
     <string name="label_date_eaten">Date Eaten</string>
     <string name="chip_today">Today</string>
     <string name="chip_pick_date">Calendar</string>
-    <string name="label_rater1_score">Rater 1\u2019s Rating</string>
-    <string name="label_rater2_score">Rater 2\u2019s Rating</string>
     <string name="label_notes_optional">Notes (Optional)</string>
     <string name="placeholder_notes">Add any thoughts or tweaks for next time…</string>
     <string name="action_submit_rating">Save Rating to Sheet</string>
