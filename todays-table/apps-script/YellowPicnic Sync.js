@@ -55,12 +55,20 @@ function syncYellowPicnicUpcomingMeals(maxOrders) {
       }
     }
 
-    const upcomingMeals = fetchYellowPicnicUpcomingMeals(orderCount);
+    const fetchResult = fetchYellowPicnicMealsAndOrders(orderCount);
+    const upcomingMeals = fetchResult.upcomingMeals;
+    const deliveredHistoryEntries = fetchResult.deliveredHistoryEntries;
     Logger.log("Upcoming meals on YellowPicnic account: " + JSON.stringify(upcomingMeals));
+
+    let historyLogged = 0;
+    if (deliveredHistoryEntries && deliveredHistoryEntries.length > 0 && typeof appendDeliveredHistoryEntries === "function") {
+      historyLogged = appendDeliveredHistoryEntries(ss, deliveredHistoryEntries);
+      Logger.log("Logged " + historyLogged + " delivered YellowPicnic meal(s) to History.");
+    }
 
     if (!upcomingMeals || upcomingMeals.length === 0) {
       Logger.log("No upcoming meals found on YellowPicnic account page.");
-      return { synced: 0, addedMeals: [], upcomingMeals: [] };
+      return { synced: 0, historyLogged: historyLogged, addedMeals: [], upcomingMeals: [] };
     }
 
     // Deduplicate upcoming meals, backfill missing image links on existing rows, and collect new unique meals
@@ -95,7 +103,7 @@ function syncYellowPicnicUpcomingMeals(maxOrders) {
 
     if (newUniqueMeals.length === 0) {
       Logger.log("All upcoming YellowPicnic meals are already on the sheet.");
-      return { synced: 0, addedMeals: [], upcomingMeals: upcomingMeals };
+      return { synced: 0, historyLogged: historyLogged, addedMeals: [], upcomingMeals: upcomingMeals };
     }
 
     const topMealRow = findFirstMealRow(sheet);
@@ -142,6 +150,10 @@ function syncYellowPicnicUpcomingMeals(maxOrders) {
       sheet.getRange(topMealRow, 4).clearContent();
     }
 
+    if (typeof invalidateHistoryCache === "function") {
+      invalidateHistoryCache();
+    }
+
     const addedNames = newUniqueMeals.map(function (m) {
       return m.name;
     });
@@ -153,13 +165,17 @@ function syncYellowPicnicUpcomingMeals(maxOrders) {
         "): " +
         JSON.stringify(addedNames)
     );
-    return { synced: addedNames.length, addedMeals: addedNames, upcomingMeals: upcomingMeals };
+    return { synced: addedNames.length, historyLogged: historyLogged, addedMeals: addedNames, upcomingMeals: upcomingMeals };
   } finally {
     lock.releaseLock();
   }
 }
 
 function fetchYellowPicnicUpcomingMeals(maxOrders) {
+  return fetchYellowPicnicMealsAndOrders(maxOrders).upcomingMeals;
+}
+
+function fetchYellowPicnicMealsAndOrders(maxOrders) {
   const orderCount = Math.max(1, Number(maxOrders) || 1);
   const scriptProps = PropertiesService.getScriptProperties();
   let username = (scriptProps.getProperty("YELLOW_PICNIC_USERNAME") || "").trim();
@@ -271,9 +287,24 @@ function fetchYellowPicnicUpcomingMeals(maxOrders) {
   }
 
   // 4a. Check the latest locked-in Recent Order(s) (/account/view-order/<id>/)
-  const latestOrderMeals = fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, orderCount);
-  for (const mealName of latestOrderMeals) {
-    addMealIfUnique(mealName, null);
+  const latestOrders = fetchLatestYellowPicnicOrders(accountHtml, cookieJar, orderCount);
+  const deliveredHistoryEntries = [];
+  for (let o = 0; o < latestOrders.length; o++) {
+    const order = latestOrders[o];
+    for (let m = 0; m < order.meals.length; m++) {
+      addMealIfUnique(order.meals[m], null);
+      if (order.isDelivered) {
+        deliveredHistoryEntries.push({
+          date: order.orderDate,
+          service: "YellowPicnic",
+          meal: order.meals[m],
+          deliveryId: "yp:order-" + order.orderId,
+          recipeKey: typeof buildHistoryRecipeKey === "function"
+            ? buildHistoryRecipeKey("YellowPicnic", order.meals[m], "")
+            : ""
+        });
+      }
+    }
   }
 
   // 4b. Also check Next Delivery carousel ONLY if it shows user-selected meals (not the 20-item unselected menu)
@@ -282,10 +313,24 @@ function fetchYellowPicnicUpcomingMeals(maxOrders) {
     addMealIfUnique(item.name, item.imageUrl);
   }
 
-  return combinedMeals;
+  return {
+    upcomingMeals: combinedMeals,
+    deliveredHistoryEntries: deliveredHistoryEntries
+  };
 }
 
 function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, maxOrders) {
+  const orders = fetchLatestYellowPicnicOrders(accountHtml, cookieJar, maxOrders);
+  const meals = [];
+  for (let i = 0; i < orders.length; i++) {
+    for (let j = 0; j < orders[i].meals.length; j++) {
+      meals.push(orders[i].meals[j]);
+    }
+  }
+  return meals;
+}
+
+function fetchLatestYellowPicnicOrders(accountHtml, cookieJar, maxOrders) {
   if (!accountHtml) return [];
   const limit = Math.max(1, Number(maxOrders) || 1);
   let searchHtml = accountHtml;
@@ -328,9 +373,15 @@ function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, maxOrders) {
     }
   }
 
-  const meals = [];
+  const orders = [];
+  const todayIso = typeof getTodayIsoString === "function"
+    ? getTodayIsoString()
+    : Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "America/New_York", "yyyy-MM-dd");
+
   for (let i = 0; i < orderUrls.length; i++) {
     const orderUrl = orderUrls[i];
+    const idMatch = orderUrl.match(/view-order\/(\d+)/i);
+    const orderId = idMatch ? idMatch[1] : String(i);
     const orderResp = UrlFetchApp.fetch(orderUrl, {
       method: "get",
       followRedirects: true,
@@ -348,6 +399,26 @@ function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, maxOrders) {
     }
 
     const orderHtml = orderResp.getContentText();
+    const statusMatch = orderHtml.match(/<mark[^>]*class=["'][^"']*order-status[^"']*["'][^>]*>([\s\S]*?)<\/mark>/i);
+    const statusText = statusMatch
+      ? decodeHtmlEntities(statusMatch[1].replace(/<[^>]+>/g, "")).trim().toLowerCase()
+      : "";
+    const isCancelled = /cancel|refund|fail|pending|trash/.test(statusText);
+
+    const dateMatch =
+      orderHtml.match(/<mark[^>]*class=["'][^"']*order-date[^"']*["'][^>]*>([\s\S]*?)<\/mark>/i) ||
+      orderHtml.match(/<time[^>]+datetime=["']([^"']+)["']/i);
+    const rawOrderDate = dateMatch
+      ? decodeHtmlEntities(dateMatch[1].replace(/<[^>]+>/g, "")).trim()
+      : "";
+    const parsedOrderDate = typeof parseDateToIsoAndDisplay === "function"
+      ? parseDateToIsoAndDisplay(rawOrderDate)
+      : { iso: "", display: rawOrderDate };
+    const isDelivered =
+      !isCancelled &&
+      (/completed|delivered/.test(statusText) ||
+        (Boolean(parsedOrderDate.iso) && parsedOrderDate.iso <= todayIso));
+
     const orderMeals = [];
     const labelRegex = /<span[^>]*class=["'][^"']*ycwc-order-item-label[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
     let m;
@@ -359,13 +430,32 @@ function fetchLatestYellowPicnicOrderMeals(accountHtml, cookieJar, maxOrders) {
         .trim();
       if (decoded) {
         orderMeals.push(decoded);
-        meals.push(decoded);
       }
     }
-    Logger.log("Parsed " + orderMeals.length + " meal(s) from YellowPicnic order (" + orderUrl + "): " + JSON.stringify(orderMeals));
+    Logger.log(
+      "Parsed " +
+        orderMeals.length +
+        " meal(s) from YellowPicnic order #" +
+        orderId +
+        " (status=" +
+        (statusText || "unknown") +
+        ", date=" +
+        (parsedOrderDate.display || rawOrderDate || "unknown") +
+        ", delivered=" +
+        isDelivered +
+        "): " +
+        JSON.stringify(orderMeals)
+    );
+    orders.push({
+      orderId: orderId,
+      orderDate: parsedOrderDate.display || rawOrderDate || "",
+      status: statusText,
+      isDelivered: isDelivered,
+      meals: orderMeals
+    });
   }
 
-  return meals;
+  return orders;
 }
 
 function extractYellowPicnicImageMap(html) {

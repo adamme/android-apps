@@ -8,6 +8,8 @@
     <string name="badge_hellofresh">HelloFresh</string>
     <string name="badge_yellowpicnic">YellowPicnic</string>
     <string name="action_refresh">Refresh Google Sheet</string>
+    <string name="action_history">Meal History</string>
+    <string name="action_back">Back</string>
     <string name="action_settings">Backend Settings</string>
     <string name="action_rate_meal">Rate Meal</string>
     <string name="action_open_recipe">View Recipe</string>
@@ -24,6 +26,12 @@
     <string name="future_meals_subtitle">Not yet delivered</string>
     <string name="delivered_caught_up_title">No Delivered Meals Waiting</string>
     <string name="delivered_caught_up_subtitle">Everything delivered so far is rated. Upcoming weeks are tucked below.</string>
+    <string name="history_title">Meal History</string>
+    <string name="history_subtitle_default">Delivered meals &amp; recipe counts</string>
+    <string name="history_search_placeholder">Search meals, notes, or year…</string>
+    <string name="history_loading">Loading meal history from Google Sheet…</string>
+    <string name="history_error_title">Couldn\u2019t Load Meal History</string>
+    <string name="history_unrated_label">Not yet rated</string>
     <string name="error_loading_title">Couldn\u2019t Reach Google Sheet</string>
     <string name="action_retry">Try Again</string>
     <string name="settings_sheet_title">Google Sheet &amp; Web App</string>

@@ -5,10 +5,13 @@ import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import coil.memory.MemoryCache
 import com.example.BuildConfig
+import com.example.model.HistoryCatalog
+import com.example.model.HistoryMealEntry
 import com.example.model.MealImageState
 import com.example.model.RateMealRequest
 import com.example.model.RaterNames
 import com.example.model.UnratedMeal
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
@@ -54,6 +57,7 @@ class MealRepository(private val context: Context) {
         private const val KEY_CACHED_RATER2_NAME = "cached_rater2_name_v1"
         private const val KEY_URL_CACHE_PREFIX = "hf_img_url_v6_"
         private const val KEY_LOCALLY_COMPLETED_MEALS = "locally_completed_meals_v1"
+        private const val HISTORY_CACHE_FILE_NAME = "meal_history_v1.json"
 
         private val AVERAGE_KEYS = setOf(
             "average", "avg", "columne", "cole", "col_e", "e", "average_rating", "mealaverage"
@@ -139,6 +143,7 @@ class MealRepository(private val context: Context) {
             .remove(KEY_CACHED_RATER1_NAME)
             .remove(KEY_CACHED_RATER2_NAME)
             .apply()
+        clearHistoryCache()
     }
 
     fun getSavedGoogleSheetUrl(): String {
@@ -155,6 +160,7 @@ class MealRepository(private val context: Context) {
             .remove(KEY_CACHED_RATER1_NAME)
             .remove(KEY_CACHED_RATER2_NAME)
             .apply()
+        clearHistoryCache()
     }
 
     fun clearLocallyCompletedMeals() {
@@ -411,6 +417,137 @@ class MealRepository(private val context: Context) {
             return MealImageState.OnlineImage(meal.imageUrl)
         }
         return null
+    }
+
+    fun clearHistoryCache() {
+        runCatching {
+            File(context.cacheDir, HISTORY_CACHE_FILE_NAME).delete()
+        }
+    }
+
+    fun getCachedHistoryCatalog(): HistoryCatalog? {
+        return runCatching {
+            val file = File(context.cacheDir, HISTORY_CACHE_FILE_NAME)
+            if (!file.exists()) return null
+            parseHistoryResponse(file.readText(), saveRaters = false)
+        }.getOrNull()
+    }
+
+    suspend fun fetchMealHistory(
+        webAppUrl: String,
+        forceRefresh: Boolean = false
+    ): HistoryCatalog = withContext(Dispatchers.IO) {
+        val baseUrl = webAppUrl.trim()
+        val separator = if (baseUrl.contains("?")) "&" else "?"
+        val refreshParam = if (forceRefresh) "&refresh=1" else ""
+        val requestUrl = "${baseUrl}${separator}view=history${refreshParam}&_ts=${System.currentTimeMillis()}"
+
+        val request = Request.Builder()
+            .url(requestUrl)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache, no-store, must-revalidate")
+            .header("Pragma", "no-cache")
+            .get()
+            .build()
+
+        val bodyString = httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Server returned HTTP ${response.code}: ${response.message}")
+            }
+            response.body?.string()
+                ?: throw IOException("Empty response from Google Sheet Web App.")
+        }
+
+        val catalog = parseHistoryResponse(bodyString, saveRaters = true)
+        runCatching {
+            File(context.cacheDir, HISTORY_CACHE_FILE_NAME).writeText(bodyString)
+        }
+        catalog
+    }
+
+    internal fun parseHistoryResponse(
+        jsonString: String,
+        saveRaters: Boolean
+    ): HistoryCatalog {
+        val trimmedBody = jsonString.trim()
+        if (trimmedBody.startsWith("<!DOCTYPE", ignoreCase = true) || trimmedBody.startsWith("<html", ignoreCase = true)) {
+            throw IOException("Apps Script returned an HTML error page instead of JSON.")
+        }
+        val root = JSONObject(trimmedBody)
+        if (root.has("error") && !root.isNull("error")) {
+            val err = root.optString("error")
+            if (err.isNotBlank()) throw IOException(err)
+        }
+        if (!root.has("entries")) {
+            throw IOException(
+                "History endpoint is not active on your deployed Apps Script yet. Redeploy Rating App.js to enable Meal History."
+            )
+        }
+
+        val topRater1 = extractOptionalJsonString(root, "rater1Name")
+        val topRater2 = extractOptionalJsonString(root, "rater2Name")
+        if (saveRaters) {
+            saveRaterNames(topRater1, topRater2)
+        }
+
+        val entriesArray = root.optJSONArray("entries")
+        val entries = mutableListOf<HistoryMealEntry>()
+        if (entriesArray != null) {
+            for (i in 0 until entriesArray.length()) {
+                val item = entriesArray.optJSONObject(i) ?: continue
+                val mealName = item.optString("meal", "").trim()
+                if (mealName.isBlank()) continue
+                val tab = item.optString("tab", "HelloFresh").trim().ifBlank { "HelloFresh" }
+                val isYellowPicnic = tab.replace(" ", "").equals("YellowPicnic", ignoreCase = true)
+                val rawRecipeUrl = extractOptionalJsonString(item, "recipeUrl")
+                val rawImageUrl = extractOptionalJsonString(item, "imageUrl")
+                val imageUrl = if (isYellowPicnic) {
+                    rawImageUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
+                        ?: rawRecipeUrl?.takeIf { isYellowPicnicProductImageUrl(it) }
+                } else {
+                    rawImageUrl?.takeIf { isValidHelloFreshMealImageUrl(it) }
+                }
+                val recipeUrl = rawRecipeUrl?.takeUnless { isYellowPicnic && isYellowPicnicProductImageUrl(it) }
+
+                val datesJson = item.optJSONArray("allDates")
+                val allDates = buildList {
+                    if (datesJson != null) {
+                        for (d in 0 until datesJson.length()) {
+                            val dateVal = datesJson.optString(d, "").trim()
+                            if (dateVal.isNotEmpty()) add(dateVal)
+                        }
+                    }
+                }
+
+                entries.add(
+                    HistoryMealEntry(
+                        id = item.optString("id", "h_${i}_${mealName.hashCode()}"),
+                        tab = tab,
+                        meal = mealName,
+                        date = item.optString("date", "").trim(),
+                        dateSortKey = item.optInt("dateSortKey", 0),
+                        rater1 = item.optString("rater1", "").trim(),
+                        rater2 = item.optString("rater2", "").trim(),
+                        average = item.optString("average", "").trim(),
+                        notes = item.optString("notes", "").trim(),
+                        count = item.optInt("count", 1).coerceAtLeast(1),
+                        allDates = allDates,
+                        recipeUrl = recipeUrl,
+                        imageUrl = imageUrl,
+                        rater1Name = extractOptionalJsonString(item, "rater1Name") ?: topRater1,
+                        rater2Name = extractOptionalJsonString(item, "rater2Name") ?: topRater2
+                    )
+                )
+            }
+        }
+
+        val totalMeals = root.optInt("totalMeals", entries.size)
+        val uniqueRecipes = root.optInt("uniqueRecipes", entries.size)
+        return HistoryCatalog(
+            entries = entries,
+            totalMeals = totalMeals,
+            uniqueRecipes = uniqueRecipes
+        )
     }
 
     suspend fun fetchUnratedMeals(webAppUrl: String): List<UnratedMeal> =

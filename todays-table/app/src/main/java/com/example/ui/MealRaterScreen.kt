@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -113,6 +114,10 @@ fun MealRaterScreen(
     val googleSheetUrl by viewModel.googleSheetUrl.collectAsStateWithLifecycle()
     val appsScriptOmitsColumnE by viewModel.appsScriptOmitsColumnE.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val historyUiState by viewModel.historyUiState.collectAsStateWithLifecycle()
+    val isRefreshingHistory by viewModel.isRefreshingHistory.collectAsStateWithLifecycle()
+
+    var showHistoryPage by rememberSaveable { mutableStateOf(false) }
 
     var lastVisibleBanner by remember { mutableStateOf<StatusBanner?>(null) }
     if (statusBanner != null) {
@@ -141,6 +146,19 @@ fun MealRaterScreen(
 
     val openRecipeSafe: (String) -> Unit = { url ->
         runCatching { uriHandler.openUri(url) }
+    }
+
+    if (showHistoryPage) {
+        HistoryScreen(
+            uiState = historyUiState,
+            isRefreshing = isRefreshingHistory,
+            raterNames = raterNames,
+            onBack = { showHistoryPage = false },
+            onRefresh = { viewModel.refreshHistory() },
+            onOpenRecipe = openRecipeSafe,
+            modifier = modifier
+        )
+        return
     }
 
     if (showSettingsSheet) {
@@ -188,6 +206,10 @@ fun MealRaterScreen(
                 uiState = uiState,
                 serviceFilter = serviceFilter,
                 onFilterChange = viewModel::setServiceFilter,
+                onHistoryClick = {
+                    viewModel.ensureHistoryLoaded()
+                    showHistoryPage = true
+                },
                 onRefreshClick = { viewModel.refreshFromSheet() },
                 onSettingsClick = { showSettingsSheet = true }
             )
@@ -514,6 +536,7 @@ private fun EditorialHeader(
     uiState: MealsUiState,
     serviceFilter: ServiceFilter,
     onFilterChange: (ServiceFilter) -> Unit,
+    onHistoryClick: () -> Unit,
     onRefreshClick: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
@@ -555,7 +578,18 @@ private fun EditorialHeader(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(
+                    onClick = onHistoryClick,
+                    modifier = Modifier.testTag("history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = stringResource(R.string.action_history),
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
                 IconButton(
                     onClick = onRefreshClick,
                     modifier = Modifier.testTag("refresh_meals_button")
@@ -1091,6 +1125,7 @@ fun TodaysTablePreview() {
                     uiState = MealsUiState.Success(unratedMeals),
                     serviceFilter = selectedFilter,
                     onFilterChange = { selectedFilter = it },
+                    onHistoryClick = {},
                     onRefreshClick = {},
                     onSettingsClick = {}
                 )

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.MealRepository
+import com.example.model.HistoryUiState
 import com.example.model.MealImageState
 import com.example.model.MealsUiState
 import com.example.model.RateMealRequest
@@ -70,7 +71,19 @@ class MealViewModel(
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
+    private val _historyUiState = MutableStateFlow<HistoryUiState>(HistoryUiState.Loading)
+    val historyUiState: StateFlow<HistoryUiState> = _historyUiState.asStateFlow()
+
+    private val _isRefreshingHistory = MutableStateFlow(false)
+    val isRefreshingHistory: StateFlow<Boolean> = _isRefreshingHistory.asStateFlow()
+
+    private var hasFetchedHistoryThisSession = false
+    private var historyFetchJob: Job? = null
+
     init {
+        repository.getCachedHistoryCatalog()?.let { cachedHistory ->
+            _historyUiState.value = HistoryUiState.Success(cachedHistory)
+        }
         val cachedMeals = repository.getCachedUnratedMeals()?.let { sortMealsByUpcomingWeek(it) }
         if (!cachedMeals.isNullOrEmpty()) {
             val initialImages = mutableMapOf<String, MealImageState>()
@@ -210,6 +223,8 @@ class MealViewModel(
         _imageStates.update { current ->
             current.filterValues { it is MealImageState.OnlineImage }
         }
+        hasFetchedHistoryThisSession = false
+        _historyUiState.value = HistoryUiState.Loading
         loadUnratedMeals(showLoadingSpinner = true)
     }
 
@@ -235,6 +250,9 @@ class MealViewModel(
                         _appsScriptOmitsColumnE.value = !repository.lastAppsScriptIncludedColumnE
                         applyMealsUpdate(freshMeals)
                     }
+                }
+                if (!hasFetchedHistoryThisSession) {
+                    loadHistory(forceRefresh = false, showPullIndicator = false)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -271,6 +289,9 @@ class MealViewModel(
                         applyMealsUpdate(freshMeals)
                     }
                 }
+                if (!hasFetchedHistoryThisSession) {
+                    loadHistory(forceRefresh = false, showPullIndicator = false)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -279,6 +300,53 @@ class MealViewModel(
                     _mealsUiState.value = MealsUiState.Error(
                         e.localizedMessage ?: "Unable to load unrated meals from Google Sheet."
                     )
+                }
+            }
+        }
+    }
+
+    fun ensureHistoryLoaded() {
+        if (!hasFetchedHistoryThisSession || _historyUiState.value is HistoryUiState.Error) {
+            loadHistory(forceRefresh = false, showPullIndicator = false)
+        }
+    }
+
+    fun refreshHistory() {
+        loadHistory(forceRefresh = true, showPullIndicator = true)
+    }
+
+    private fun loadHistory(
+        forceRefresh: Boolean,
+        showPullIndicator: Boolean
+    ) {
+        if (historyFetchJob?.isActive == true && !forceRefresh) return
+        historyFetchJob?.cancel()
+        historyFetchJob = viewModelScope.launch {
+            if (showPullIndicator) {
+                _isRefreshingHistory.value = true
+            } else if (_historyUiState.value !is HistoryUiState.Success) {
+                _historyUiState.value = HistoryUiState.Loading
+            }
+            try {
+                val catalog = repository.fetchMealHistory(
+                    webAppUrl = _webAppUrl.value,
+                    forceRefresh = forceRefresh
+                )
+                hasFetchedHistoryThisSession = true
+                _raterNames.value = repository.getCachedRaterNames()
+                _historyUiState.value = HistoryUiState.Success(catalog)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to fetch meal history from Google Sheet", e)
+                if (_historyUiState.value !is HistoryUiState.Success) {
+                    _historyUiState.value = HistoryUiState.Error(
+                        e.localizedMessage ?: "Unable to load meal history from Google Sheet."
+                    )
+                }
+            } finally {
+                if (showPullIndicator) {
+                    _isRefreshingHistory.value = false
                 }
             }
         }
@@ -387,6 +455,7 @@ class MealViewModel(
                         postSubmitSyncJob = viewModelScope.launch {
                             // Refresh immediately and after row movement settles
                             syncSheetWhileForeground()
+                            loadHistory(forceRefresh = true, showPullIndicator = false)
                             delay(1_800L)
                             syncSheetWhileForeground()
                         }

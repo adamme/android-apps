@@ -14,18 +14,27 @@ function syncHelloFreshUpcomingMeals() {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const upcomingMeals = fetchHelloFreshUpcomingMeals();
+    const syncResult = fetchHelloFreshMealsAndDeliveries();
+    const upcomingMeals = syncResult.upcomingMeals;
+    const deliveredHistoryEntries = syncResult.deliveredHistoryEntries;
     Logger.log("Upcoming meals on HelloFresh account: " + JSON.stringify(upcomingMeals));
-
-    if (!upcomingMeals || upcomingMeals.length === 0) {
-      Logger.log("No upcoming selected meals found on HelloFresh.");
-      return { synced: 0, addedMeals: [], upcomingMeals: [] };
-    }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = getSheetForTab(ss, "HelloFresh");
     if (!sheet) {
       throw new Error("HelloFresh sheet tab not found.");
+    }
+
+    // Record only delivered meals (including repeat orders) into the History tab
+    let historyLogged = 0;
+    if (deliveredHistoryEntries && deliveredHistoryEntries.length > 0 && typeof appendDeliveredHistoryEntries === "function") {
+      historyLogged = appendDeliveredHistoryEntries(ss, deliveredHistoryEntries);
+      Logger.log("Logged " + historyLogged + " delivered HelloFresh meal(s) to History.");
+    }
+
+    if (!upcomingMeals || upcomingMeals.length === 0) {
+      Logger.log("No upcoming selected meals found on HelloFresh.");
+      return { synced: 0, historyLogged: historyLogged, addedMeals: [], upcomingMeals: [] };
     }
 
     const lastRow = sheet.getLastRow();
@@ -77,7 +86,11 @@ function syncHelloFreshUpcomingMeals() {
       }
     }
 
-    // Deduplicate upcoming meals, backfill unrated cell notes, and collect new unique meals
+    const imageUrlCol = typeof findOrCreateImageUrlColumn === "function"
+      ? findOrCreateImageUrlColumn(sheet)
+      : -1;
+
+    // Deduplicate upcoming meals, backfill unrated cell notes & Image URLs, and collect new unique meals
     const newUniqueMeals = [];
     for (const item of upcomingMeals) {
       const cleanName = (item.name || "").replace(/\s+/g, " ").trim();
@@ -101,6 +114,12 @@ function syncHelloFreshUpcomingMeals() {
           sheet.getRange(unratedEntry.row, 2).setNote(desiredNote);
           unratedEntry.note = desiredNote;
         }
+        if (unratedEntry && imageUrlCol > 0 && item.imageUrl) {
+          const existingImg = String(sheet.getRange(unratedEntry.row, imageUrlCol).getDisplayValue() || "").trim();
+          if (!existingImg) {
+            sheet.getRange(unratedEntry.row, imageUrlCol).setValue(item.imageUrl);
+          }
+        }
         continue;
       }
 
@@ -112,7 +131,7 @@ function syncHelloFreshUpcomingMeals() {
 
     if (newUniqueMeals.length === 0) {
       Logger.log("All upcoming HelloFresh meals are already on the sheet.");
-      return { synced: 0, addedMeals: [], upcomingMeals: upcomingMeals };
+      return { synced: 0, historyLogged: historyLogged, addedMeals: [], upcomingMeals: upcomingMeals };
     }
 
     const topMealRow = findFirstMealRow(sheet);
@@ -163,6 +182,13 @@ function syncHelloFreshUpcomingMeals() {
       }
       sheet.getRange(topMealRow, 3).clearContent();
       sheet.getRange(topMealRow, 4).clearContent();
+      if (imageUrlCol > 0 && mealItem.imageUrl) {
+        sheet.getRange(topMealRow, imageUrlCol).setValue(mealItem.imageUrl);
+      }
+    }
+
+    if (typeof invalidateHistoryCache === "function") {
+      invalidateHistoryCache();
     }
 
     const addedNames = newUniqueMeals.map(function (m) {
@@ -176,13 +202,17 @@ function syncHelloFreshUpcomingMeals() {
         "): " +
         JSON.stringify(addedNames)
     );
-    return { synced: addedNames.length, addedMeals: addedNames, upcomingMeals: upcomingMeals };
+    return { synced: addedNames.length, historyLogged: historyLogged, addedMeals: addedNames, upcomingMeals: upcomingMeals };
   } finally {
     lock.releaseLock();
   }
 }
 
 function fetchHelloFreshUpcomingMeals() {
+  return fetchHelloFreshMealsAndDeliveries().upcomingMeals;
+}
+
+function fetchHelloFreshMealsAndDeliveries() {
   const scriptProps = PropertiesService.getScriptProperties();
   const configuredSubId =
     (scriptProps.getProperty("HELLOFRESH_SUBSCRIPTION_ID") ||
@@ -239,18 +269,28 @@ function fetchHelloFreshUpcomingMeals() {
   // Grab up to the next 4 upcoming future delivery weeks
   const targetDeliveries = futureDeliveries.slice(0, 4);
 
-  if (targetDeliveries.length === 0) {
-    Logger.log("No upcoming RUNNING HelloFresh deliveries found.");
-    return [];
-  }
+  // Also grab recent delivered weeks (deliveryDate <= today, not skipped/cancelled/paused) for History counts
+  const cancelledStates = ["SKIPPED", "CANCELLED", "CANCELED", "PAUSED"];
+  const deliveredDeliveries = items
+    .filter(function (item) {
+      if (configuredSubId && String(item.subscriptionId) !== configuredSubId) return false;
+      const state = String(item.state || item.status || "").toUpperCase();
+      if (!state || cancelledStates.indexOf(state) !== -1 || item.deliveryBlocked) return false;
+      const deliveryDate = String(item.deliveryDate || "").slice(0, 10);
+      return Boolean(deliveryDate) && deliveryDate <= todayStr;
+    })
+    .sort(function (a, b) {
+      return String(b.deliveryDate || "").localeCompare(String(a.deliveryDate || ""));
+    })
+    .slice(0, 8);
 
   const selectedMeals = [];
   const seenKeys = new Set();
+  const deliveredHistoryEntries = [];
   let successfulWeeks = 0;
   let lastMenuError = null;
 
-  for (let d = 0; d < targetDeliveries.length; d++) {
-    const delivery = targetDeliveries[d];
+  function fetchMenuSelectionsForDelivery(delivery) {
     const week = delivery.id;
     const effectiveSubId = configuredSubId || String(delivery.subscriptionId || "");
     const deliveryDateIso = String(delivery.deliveryDate || "").slice(0, 10);
@@ -275,7 +315,6 @@ function fetchHelloFreshUpcomingMeals() {
         ")"
     );
 
-    // 2. Fetch the menu for that delivery week and filter for selected meals (selection.quantity > 0)
     const menuParams = {
       "delivery-option": deliveryOption,
       "locale": "en-US",
@@ -314,10 +353,9 @@ function fetchHelloFreshUpcomingMeals() {
         "): " +
         menuResp.getContentText();
       Logger.log("Warning: " + lastMenuError);
-      continue;
+      return null;
     }
 
-    successfulWeeks++;
     const menuData = JSON.parse(menuResp.getContentText());
     const meals = menuData.meals || [];
     const addOnGroups =
@@ -335,6 +373,7 @@ function fetchHelloFreshUpcomingMeals() {
       }
     }
 
+    const picked = [];
     for (let i = 0; i < allEntries.length; i++) {
       const entry = allEntries[i];
       const quantity = getHelloFreshSelectedQuantity(entry);
@@ -343,12 +382,8 @@ function fetchHelloFreshUpcomingMeals() {
         const name = String(r.name).trim();
         const headline = r.headline ? String(r.headline).trim() : "";
         const fullName = headline ? name + " " + headline : name;
-        const dedupeKey = (r.id ? String(r.id).toLowerCase() : "") || normalizeMealName(name);
-        if (seenKeys.has(dedupeKey)) continue;
-        seenKeys.add(dedupeKey);
-
         const recipeUrl = buildHelloFreshRecipeUrl(r);
-        selectedMeals.push({
+        picked.push({
           id: r.id || "",
           name: name,
           fullName: fullName,
@@ -361,13 +396,49 @@ function fetchHelloFreshUpcomingMeals() {
         });
       }
     }
+    return picked;
   }
 
-  if (successfulWeeks === 0 && lastMenuError) {
+  for (let d = 0; d < targetDeliveries.length; d++) {
+    const picked = fetchMenuSelectionsForDelivery(targetDeliveries[d]);
+    if (!picked) continue;
+    successfulWeeks++;
+    for (let i = 0; i < picked.length; i++) {
+      const item = picked[i];
+      const dedupeKey = (item.id ? String(item.id).toLowerCase() : "") || normalizeMealName(item.name);
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      selectedMeals.push(item);
+    }
+  }
+
+  for (let d = 0; d < deliveredDeliveries.length; d++) {
+    const delivery = deliveredDeliveries[d];
+    const picked = fetchMenuSelectionsForDelivery(delivery);
+    if (!picked) continue;
+    for (let i = 0; i < picked.length; i++) {
+      const item = picked[i];
+      deliveredHistoryEntries.push({
+        date: item.deliveryDate,
+        service: "HelloFresh",
+        meal: item.name,
+        deliveryId: "hf:" + String(item.week || item.deliveryDate),
+        recipeUrl: item.recipeUrl,
+        recipeKey: typeof buildHistoryRecipeKey === "function"
+          ? buildHistoryRecipeKey("HelloFresh", item.name, item.id || item.recipeUrl)
+          : ""
+      });
+    }
+  }
+
+  if (targetDeliveries.length > 0 && successfulWeeks === 0 && lastMenuError) {
     throw new Error(lastMenuError);
   }
 
-  return selectedMeals;
+  return {
+    upcomingMeals: selectedMeals,
+    deliveredHistoryEntries: deliveredHistoryEntries
+  };
 }
 
 function formatHelloFreshWeekNote(isoDate) {

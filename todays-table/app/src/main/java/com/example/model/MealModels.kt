@@ -169,3 +169,123 @@ sealed interface MealsUiState {
     data class Success(val meals: List<UnratedMeal>) : MealsUiState
     data class Error(val message: String) : MealsUiState
 }
+
+data class HistoryMealEntry(
+    val id: String,
+    val tab: String,
+    val meal: String,
+    val date: String,
+    val dateSortKey: Int,
+    val rater1: String,
+    val rater2: String,
+    val average: String,
+    val notes: String = "",
+    val count: Int = 1,
+    val allDates: List<String> = emptyList(),
+    val recipeUrl: String? = null,
+    val imageUrl: String? = null,
+    val rater1Name: String? = null,
+    val rater2Name: String? = null
+) {
+    val isHelloFresh: Boolean
+        get() = tab.replace(" ", "").equals("HelloFresh", ignoreCase = true)
+
+    val isYellowPicnic: Boolean
+        get() = tab.replace(" ", "").equals("YellowPicnic", ignoreCase = true)
+
+    val year: Int
+        get() = if (dateSortKey > 0) dateSortKey / 10000 else 0
+
+    val month: Int
+        get() = if (dateSortKey > 0) (dateSortKey / 100) % 100 else 0
+
+    val day: Int
+        get() = if (dateSortKey > 0) dateSortKey % 100 else 0
+
+    val monthYearLabel: String
+        get() {
+            if (year <= 0 || month !in 1..12) return "Undated"
+            return "${FULL_MONTHS[month - 1]} $year"
+        }
+
+    val shortMonthYearLabel: String
+        get() {
+            if (year <= 0 || month !in 1..12) return "Undated"
+            return "${SHORT_MONTHS[month - 1]} $year"
+        }
+
+    val displayDate: String
+        get() {
+            if (year <= 0 || month !in 1..12 || day !in 1..31) return date.ifBlank { "Undated" }
+            return "${SHORT_MONTHS[month - 1]} $day, $year"
+        }
+
+    val hasRatings: Boolean
+        get() = rater1.isNotBlank() || rater2.isNotBlank() || average.isNotBlank()
+
+    val displayMealName: String
+        get() {
+            val trimmed = meal.trim()
+            val withIndex = trimmed.indexOf("with ", ignoreCase = true)
+            if (withIndex > 0) {
+                val suffix = trimmed.substring(withIndex)
+                val halfLen = suffix.length / 2
+                if (halfLen >= 8) {
+                    val firstHalf = suffix.substring(0, halfLen).trim()
+                    val secondHalf = suffix.substring(halfLen).trim()
+                    if (firstHalf.equals(secondHalf, ignoreCase = true)) {
+                        return trimmed.substring(0, withIndex) + firstHalf
+                    }
+                }
+            }
+            return trimmed
+        }
+
+    companion object {
+        private val FULL_MONTHS = arrayOf(
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        )
+        private val SHORT_MONTHS = arrayOf(
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        )
+
+        fun formatDisplayDate(rawDate: String): String {
+            val trimmed = rawDate.trim()
+            if (trimmed.isEmpty()) return ""
+            val usMatch = Regex("""^(\d{1,2})/(\d{1,2})/(\d{2,4})$""").find(trimmed)
+            if (usMatch != null) {
+                val m = usMatch.groupValues[1].toIntOrNull() ?: return trimmed
+                val d = usMatch.groupValues[2].toIntOrNull() ?: return trimmed
+                var y = usMatch.groupValues[3].toIntOrNull() ?: return trimmed
+                if (y < 100) y += 2000
+                if (m in 1..12 && d in 1..31) {
+                    return "${SHORT_MONTHS[m - 1]} $d, $y"
+                }
+            }
+            val isoMatch = Regex("""^(\d{4})-(\d{1,2})-(\d{1,2})""").find(trimmed)
+            if (isoMatch != null) {
+                val y = isoMatch.groupValues[1].toIntOrNull() ?: return trimmed
+                val m = isoMatch.groupValues[2].toIntOrNull() ?: return trimmed
+                val d = isoMatch.groupValues[3].toIntOrNull() ?: return trimmed
+                if (m in 1..12 && d in 1..31) {
+                    return "${SHORT_MONTHS[m - 1]} $d, $y"
+                }
+            }
+            return trimmed
+        }
+    }
+}
+
+data class HistoryCatalog(
+    val entries: List<HistoryMealEntry>,
+    val totalMeals: Int,
+    val uniqueRecipes: Int
+)
+
+sealed interface HistoryUiState {
+    data object Loading : HistoryUiState
+    data class Success(val catalog: HistoryCatalog) : HistoryUiState
+    data class Error(val message: String) : HistoryUiState
+}
