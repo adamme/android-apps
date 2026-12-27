@@ -415,7 +415,50 @@ function jsonResponse(obj) {
 
 function invalidateHistoryCache() {
   try {
-    CacheService.getScriptCache().remove(HISTORY_CACHE_KEY);
+    const cache = CacheService.getScriptCache();
+    const keys = [HISTORY_CACHE_KEY, HISTORY_CACHE_KEY + "_meta"];
+    for (let i = 0; i < 8; i++) {
+      keys.push(HISTORY_CACHE_KEY + "_" + i);
+    }
+    cache.removeAll(keys);
+  } catch (_) {}
+}
+
+function readChunkedHistoryCache(cache) {
+  try {
+    const metaRaw = cache.get(HISTORY_CACHE_KEY + "_meta");
+    if (!metaRaw) return null;
+    const chunkCount = Number(metaRaw);
+    if (!chunkCount || chunkCount < 1 || chunkCount > 8) return null;
+    const keys = [];
+    for (let i = 0; i < chunkCount; i++) {
+      keys.push(HISTORY_CACHE_KEY + "_" + i);
+    }
+    const map = cache.getAll(keys);
+    let combined = "";
+    for (let i = 0; i < chunkCount; i++) {
+      const part = map[keys[i]];
+      if (!part) return null;
+      combined += part;
+    }
+    return JSON.parse(combined);
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeChunkedHistoryCache(cache, payload) {
+  try {
+    const serialized = JSON.stringify(payload);
+    const chunkSize = 90000;
+    const chunkCount = Math.ceil(serialized.length / chunkSize);
+    if (chunkCount < 1 || chunkCount > 8) return;
+    const entries = {};
+    entries[HISTORY_CACHE_KEY + "_meta"] = String(chunkCount);
+    for (let i = 0; i < chunkCount; i++) {
+      entries[HISTORY_CACHE_KEY + "_" + i] = serialized.slice(i * chunkSize, (i + 1) * chunkSize);
+    }
+    cache.putAll(entries, 600);
   } catch (_) {}
 }
 
@@ -673,12 +716,8 @@ function appendDeliveredHistoryEntries(ss, entries, options) {
 function getHistoryPayload(ss, forceRefresh) {
   const cache = CacheService.getScriptCache();
   if (!forceRefresh) {
-    try {
-      const cached = cache.get(HISTORY_CACHE_KEY);
-      if (cached) {
-        return JSON.parse(cached);
-      }
-    } catch (_) {}
+    const cachedObj = readChunkedHistoryCache(cache);
+    if (cachedObj) return cachedObj;
   }
 
   const todayIso = getTodayIsoString();
@@ -840,7 +879,8 @@ function getHistoryPayload(ss, forceRefresh) {
 
   const entries = rawOccurrences.map(function (occ) {
     const master = occ.master;
-    return {
+    const count = countByRecipe[occ.canonicalKey] || 1;
+    const item = {
       id: occ.id,
       tab: occ.tab,
       meal: occ.meal,
@@ -849,14 +889,21 @@ function getHistoryPayload(ss, forceRefresh) {
       rater1: master ? master.rater1 : "",
       rater2: master ? master.rater2 : "",
       average: master ? master.average : "",
-      notes: master ? master.notes : "",
-      count: countByRecipe[occ.canonicalKey] || 1,
-      allDates: datesByRecipe[occ.canonicalKey] || [],
-      recipeUrl: master ? master.recipeUrl : null,
-      imageUrl: master ? master.imageUrl : null,
-      rater1Name: master ? master.rater1Name : topRater1Name,
-      rater2Name: master ? master.rater2Name : topRater2Name
+      count: count
     };
+    if (master && master.notes) item.notes = master.notes;
+    if (count > 1 && datesByRecipe[occ.canonicalKey] && datesByRecipe[occ.canonicalKey].length > 1) {
+      item.allDates = datesByRecipe[occ.canonicalKey];
+    }
+    if (master && master.recipeUrl) item.recipeUrl = master.recipeUrl;
+    if (master && master.imageUrl) item.imageUrl = master.imageUrl;
+    if (master && master.rater1Name && master.rater1Name !== topRater1Name) {
+      item.rater1Name = master.rater1Name;
+    }
+    if (master && master.rater2Name && master.rater2Name !== topRater2Name) {
+      item.rater2Name = master.rater2Name;
+    }
+    return item;
   });
 
   const payload = {
@@ -867,13 +914,7 @@ function getHistoryPayload(ss, forceRefresh) {
     entries: entries
   };
 
-  try {
-    const serialized = JSON.stringify(payload);
-    if (serialized.length < 95000) {
-      cache.put(HISTORY_CACHE_KEY, serialized, 600);
-    }
-  } catch (_) {}
-
+  writeChunkedHistoryCache(cache, payload);
   return payload;
 }
 
