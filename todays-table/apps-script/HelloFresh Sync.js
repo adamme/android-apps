@@ -383,12 +383,15 @@ function fetchHelloFreshMealsAndDeliveries() {
         const headline = r.headline ? String(r.headline).trim() : "";
         const fullName = headline ? name + " " + headline : name;
         const recipeUrl = buildHelloFreshRecipeUrl(r);
+        const normalizedImage = typeof buildHelloFreshCdnImageUrl === "function"
+          ? buildHelloFreshCdnImageUrl(r.imagePath || r.image)
+          : (r.image || null);
         picked.push({
           id: r.id || "",
           name: name,
           fullName: fullName,
           recipeUrl: recipeUrl,
-          imageUrl: r.image || null,
+          imageUrl: normalizedImage,
           quantity: quantity,
           week: week,
           deliveryDate: deliveryDateIso,

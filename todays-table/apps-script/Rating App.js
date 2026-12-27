@@ -200,6 +200,10 @@ function doPost(e) {
   lock.waitLock(10000);
   try {
     const body = JSON.parse(e.postData.contents);
+    if (body && body.action === "backfillHistoryAndImages") {
+      const result = backfillHistoryAndImages(body.maxLookups || 300);
+      return jsonResponse({ success: true, result: result });
+    }
     const { tab, rowNumber, meal, date, rater1, rater2, notes } = body;
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -516,8 +520,106 @@ function normalizeHistoryMealText(name) {
 
 function extractHelloFreshRecipeId(url) {
   if (!url) return "";
-  const m = String(url).match(/-([a-f0-9]{24})(?:[/?#]|$)/i);
+  const m = String(url).match(/-([a-f0-9]{24})(?:-[a-f0-9]{6,12}\.pdf|[/?#]|$)/i);
   return m && m[1] ? m[1].toLowerCase() : "";
+}
+
+function buildHelloFreshCdnImageUrl(imagePathOrUrl) {
+  const raw = String(imagePathOrUrl || "").trim();
+  if (!raw || isInvalidHelloFreshPlaceholderImage(raw)) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    const s3Match = raw.match(/https?:\/\/img\.hellofresh\.com\/hellofresh_s3(\/image\/.+)$/i);
+    if (s3Match && s3Match[1]) {
+      return "https://img.hellofresh.com/f_auto,fl_lossy,q_auto,w_800/hellofresh_s3" + s3Match[1];
+    }
+    if (/d3hvwccx09j84u\.cloudfront\.net/i.test(raw)) {
+      const cfMatch = raw.match(/(\/image\/.+)$/i);
+      if (cfMatch && cfMatch[1]) {
+        return "https://img.hellofresh.com/f_auto,fl_lossy,q_auto,w_800/hellofresh_s3" + cfMatch[1];
+      }
+      return null;
+    }
+    return raw;
+  }
+  const cleanPath = raw.charAt(0) === "/" ? raw : "/" + raw;
+  if (cleanPath.indexOf("/image/") === 0) {
+    return "https://img.hellofresh.com/f_auto,fl_lossy,q_auto,w_800/hellofresh_s3" + cleanPath;
+  }
+  return "https://img.hellofresh.com/f_auto,fl_lossy,q_auto,w_800/hellofresh_s3/image" + cleanPath;
+}
+
+function getHelloFreshApiBearerToken() {
+  try {
+    if (typeof getHelloFreshAccessToken === "function") {
+      const token = getHelloFreshAccessToken(PropertiesService.getScriptProperties());
+      if (token) return token;
+    }
+  } catch (err) {
+    Logger.log("HelloFresh refresh token unavailable, falling back to public guest token: " + err.message);
+  }
+  try {
+    const resp = UrlFetchApp.fetch("https://www.hellofresh.com/recipes", {
+      method: "get",
+      muteHttpExceptions: true,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      }
+    });
+    if (resp.getResponseCode() === 200) {
+      const html = resp.getContentText();
+      const match = html.match(/"access_token"\s*:\s*"([^"]+)"/);
+      if (match && match[1]) return match[1];
+    }
+  } catch (_) {}
+  return null;
+}
+
+function normalizeAlnumWords(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/['’™®]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function pickBestHelloFreshSearchImage(mealName, items) {
+  if (!items || items.length === 0) return null;
+  const targetFull = normalizeAlnumWords(mealName);
+  const targetBase = normalizeAlnumWords(String(mealName || "").split(/\s+(?:with|in\s+a|plus)\s+/i)[0]);
+  const targetTokens = (targetBase || targetFull).split(" ").filter(function (w) { return w.length >= 3; });
+
+  let bestItem = null;
+  let bestScore = -1;
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || (!it.imagePath && !it.image)) continue;
+    const candName = normalizeAlnumWords(it.name || "");
+    const candFull = normalizeAlnumWords((it.name || "") + " " + (it.headline || ""));
+    let score = 0;
+    if (candName === targetFull || candName === targetBase || candFull === targetFull) {
+      score += 100;
+    } else if (candName.indexOf(targetBase) !== -1 || targetBase.indexOf(candName) !== -1) {
+      score += 50;
+    }
+    if (targetTokens.length > 0) {
+      let hits = 0;
+      for (let t = 0; t < targetTokens.length; t++) {
+        if (candFull.indexOf(targetTokens[t]) !== -1) hits++;
+      }
+      score += Math.round((hits / targetTokens.length) * 40);
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestItem = it;
+    }
+  }
+
+  // Require a reasonable match (>= 18 points) or single strong first hit
+  if (bestItem && bestScore >= 18) {
+    return buildHelloFreshCdnImageUrl(bestItem.imagePath || bestItem.image);
+  }
+  return null;
 }
 
 function buildHistoryRecipeKey(service, mealName, recipeUrlOrId) {
@@ -921,16 +1023,21 @@ function getHistoryPayload(ss, forceRefresh) {
 /**
  * One-time (and safely re-runnable) helper to:
  * 1. Create the History tab and backfill all already-rated meals from HelloFresh & YellowPicnic.
- * 2. Backfill the hidden Image URL column on HelloFresh & YellowPicnic tabs for older rated meals.
+ * 2. Backfill the hidden Image URL column on HelloFresh & YellowPicnic tabs using HelloFresh's
+ *    Gateway API (parallel batched fetch by recipe ID + search fallback) and YellowPicnic's catalog.
  */
 function backfillHistoryAndImages(maxHelloFreshImageLookups) {
-  const imageLimit = Math.max(0, Number(maxHelloFreshImageLookups) || 40);
+  const imageLimit = Math.max(0, Number(maxHelloFreshImageLookups) || 300);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   getOrCreateHistorySheet(ss);
 
   const historySeedEntries = [];
   let imagesBackfilled = 0;
-  let ypCatalogMap = null;
+  let hfIdHits = 0;
+  let hfSearchHits = 0;
+  let ypCatalogHits = 0;
+
+  const hfUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
   for (const tabName of TABS) {
     const sheet = getSheetForTab(ss, tabName);
@@ -942,8 +1049,22 @@ function backfillHistoryAndImages(maxHelloFreshImageLookups) {
     const richText = sheet.getRange(2, 2, maxRows, 1).getRichTextValues();
     const cellNotes = sheet.getRange(2, 2, maxRows, 1).getNotes();
     const existingImages = sheet.getRange(2, imageCol, maxRows, 1).getDisplayValues();
+    const updatedImages = existingImages.map(function (r) { return [String(r[0] || "").trim()]; });
+    let sheetDirty = false;
 
-    let hfLookups = 0;
+    const hfByIdQueue = [];
+    const hfSearchQueue = [];
+    let ypCatalogMap = null;
+
+    if (tabName === "YellowPicnic" && typeof fetchYellowPicnicAllMealsCatalogImageMap === "function") {
+      const rawMap = fetchYellowPicnicAllMealsCatalogImageMap();
+      ypCatalogMap = {};
+      for (const k of Object.keys(rawMap)) {
+        ypCatalogMap[k] = rawMap[k];
+        ypCatalogMap[normalizeAlnumWords(k)] = rawMap[k];
+      }
+    }
+
     for (let i = 0; i < values.length; i++) {
       const row = values[i];
       const mealName = String(row[1] || "").trim();
@@ -967,33 +1088,151 @@ function backfillHistoryAndImages(maxHelloFreshImageLookups) {
         });
       }
 
-      const currentImg = String(existingImages[i][0] || "").trim();
-      if (!currentImg && !isDirectImageLink) {
-        let resolvedImg = null;
-        if (tabName === "HelloFresh") {
-          resolvedImg = extractImageUrlFromCellNote(cellNotes[i][0]);
-          if (!resolvedImg && linkUrl && hfLookups < imageLimit) {
-            hfLookups++;
-            resolvedImg = resolveMealImage("HelloFresh", mealName, linkUrl);
-          }
-        } else if (tabName === "YellowPicnic") {
-          if (ypCatalogMap === null && typeof fetchYellowPicnicAllMealsCatalogImageMap === "function") {
-            ypCatalogMap = fetchYellowPicnicAllMealsCatalogImageMap();
-          }
-          if (ypCatalogMap) {
-            resolvedImg = ypCatalogMap[normalizeHistoryMealText(mealName)] || null;
-          }
+      const currentImg = updatedImages[i][0];
+      if (currentImg && tabName === "HelloFresh") {
+        const optimized = buildHelloFreshCdnImageUrl(currentImg);
+        if (optimized && optimized !== currentImg) {
+          updatedImages[i][0] = optimized;
+          sheetDirty = true;
         }
-        if (resolvedImg) {
-          sheet.getRange(i + 2, imageCol).setValue(resolvedImg);
+        continue;
+      }
+      if (currentImg || isDirectImageLink) continue;
+
+      if (tabName === "HelloFresh") {
+        const noteImg = buildHelloFreshCdnImageUrl(extractImageUrlFromCellNote(cellNotes[i][0]));
+        if (noteImg) {
+          updatedImages[i][0] = noteImg;
+          sheetDirty = true;
           imagesBackfilled++;
+          continue;
+        }
+        const recipeId = extractHelloFreshRecipeId(linkUrl);
+        if (recipeId) {
+          hfByIdQueue.push({ idx: i, mealName: mealName, recipeId: recipeId });
+        } else {
+          hfSearchQueue.push({ idx: i, mealName: mealName });
+        }
+      } else if (tabName === "YellowPicnic" && ypCatalogMap) {
+        const ypImg =
+          ypCatalogMap[normalizeHistoryMealText(mealName)] ||
+          ypCatalogMap[normalizeAlnumWords(mealName)] ||
+          null;
+        if (ypImg) {
+          updatedImages[i][0] = ypImg;
+          sheetDirty = true;
+          imagesBackfilled++;
+          ypCatalogHits++;
         }
       }
+    }
+
+    if (tabName === "HelloFresh" && (hfByIdQueue.length > 0 || hfSearchQueue.length > 0)) {
+      const bearerToken = getHelloFreshApiBearerToken();
+      if (bearerToken) {
+        const apiHeaders = {
+          "User-Agent": hfUa,
+          "Authorization": "Bearer " + bearerToken,
+          "Accept": "application/json"
+        };
+
+        // Batch-fetch HelloFresh recipes by 24-hex ID (25 concurrent requests per batch)
+        let lookupsDone = 0;
+        const batchSize = 25;
+        for (let start = 0; start < hfByIdQueue.length && lookupsDone < imageLimit; start += batchSize) {
+          const slice = hfByIdQueue.slice(start, Math.min(start + batchSize, start + (imageLimit - lookupsDone)));
+          const reqs = slice.map(function (entry) {
+            return {
+              url: "https://www.hellofresh.com/gw/recipes/recipes/" + entry.recipeId + "?country=US&locale=en-US",
+              method: "get",
+              muteHttpExceptions: true,
+              headers: apiHeaders
+            };
+          });
+          lookupsDone += slice.length;
+          try {
+            const resps = UrlFetchApp.fetchAll(reqs);
+            for (let r = 0; r < resps.length; r++) {
+              const entry = slice[r];
+              const resp = resps[r];
+              let imgUrl = null;
+              if (resp && resp.getResponseCode() === 200) {
+                try {
+                  const data = JSON.parse(resp.getContentText());
+                  imgUrl = buildHelloFreshCdnImageUrl(data.imagePath || data.image);
+                } catch (_) {}
+              }
+              if (imgUrl) {
+                updatedImages[entry.idx][0] = imgUrl;
+                sheetDirty = true;
+                imagesBackfilled++;
+                hfIdHits++;
+              } else {
+                // Fall back to search by meal title if ID didn't return an image
+                hfSearchQueue.push({ idx: entry.idx, mealName: entry.mealName });
+              }
+            }
+          } catch (batchErr) {
+            Logger.log("Warning: HelloFresh ID batch failed: " + batchErr.message);
+          }
+        }
+
+        // Batch-search remaining HelloFresh meals by base title
+        for (let start = 0; start < hfSearchQueue.length && lookupsDone < imageLimit; start += batchSize) {
+          const slice = hfSearchQueue.slice(start, Math.min(start + batchSize, start + (imageLimit - lookupsDone)));
+          const reqs = slice.map(function (entry) {
+            const baseQuery = String(entry.mealName || "")
+              .split(/\s+(?:with|in\s+a|plus)\s+/i)[0]
+              .replace(/[™®“”"]/g, "")
+              .trim() || entry.mealName;
+            return {
+              url: "https://www.hellofresh.com/gw/recipes/recipes/search?country=US&locale=en-US&take=5&q=" +
+                encodeURIComponent(baseQuery),
+              method: "get",
+              muteHttpExceptions: true,
+              headers: apiHeaders
+            };
+          });
+          lookupsDone += slice.length;
+          try {
+            const resps = UrlFetchApp.fetchAll(reqs);
+            for (let r = 0; r < resps.length; r++) {
+              const entry = slice[r];
+              const resp = resps[r];
+              if (resp && resp.getResponseCode() === 200) {
+                try {
+                  const data = JSON.parse(resp.getContentText());
+                  const imgUrl = pickBestHelloFreshSearchImage(entry.mealName, data.items || []);
+                  if (imgUrl) {
+                    updatedImages[entry.idx][0] = imgUrl;
+                    sheetDirty = true;
+                    imagesBackfilled++;
+                    hfSearchHits++;
+                  }
+                } catch (_) {}
+              }
+            }
+          } catch (searchErr) {
+            Logger.log("Warning: HelloFresh search batch failed: " + searchErr.message);
+          }
+        }
+      }
+    }
+
+    if (sheetDirty) {
+      sheet.getRange(2, imageCol, maxRows, 1).setValues(updatedImages);
     }
   }
 
   const historyAdded = appendDeliveredHistoryEntries(ss, historySeedEntries, { matchNearbyDays: 7 });
   invalidateHistoryCache();
-  Logger.log("Backfill complete: added " + historyAdded + " History row(s), backfilled " + imagesBackfilled + " image URL(s).");
-  return { historyAdded: historyAdded, imagesBackfilled: imagesBackfilled };
+  const summary = {
+    historyAdded: historyAdded,
+    imagesBackfilled: imagesBackfilled,
+    hfIdHits: hfIdHits,
+    hfSearchHits: hfSearchHits,
+    ypCatalogHits: ypCatalogHits
+  };
+  Logger.log("Backfill complete: " + JSON.stringify(summary));
+  return summary;
 }
