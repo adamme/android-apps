@@ -2,6 +2,7 @@ package com.example.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -34,9 +36,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -56,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -63,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
@@ -114,12 +120,17 @@ fun MealRaterScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    var todayKey by remember { mutableIntStateOf(UnratedMeal.currentDateKey()) }
+    var futureMealsExpanded by rememberSaveable { mutableStateOf(false) }
+
     // Automatic sheet refresh strictly runs ONLY while the app is open in the foreground (RESUMED)
     LaunchedEffect(lifecycleOwner, viewModel) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            todayKey = UnratedMeal.currentDateKey()
             viewModel.syncSheetWhileForeground()
             while (isActive) {
                 delay(FOREGROUND_REFRESH_INTERVAL_MS)
+                todayKey = UnratedMeal.currentDateKey()
                 viewModel.syncSheetWhileForeground()
             }
         }
@@ -354,6 +365,9 @@ fun MealRaterScreen(
                                     }
                                 }
                             }
+                            val (futureMeals, currentMeals) = remember(filteredMeals, todayKey) {
+                                filteredMeals.partition { it.isFutureDelivery(todayKey) }
+                            }
 
                             if (filteredMeals.isEmpty()) {
                                 EmptyQueueView(
@@ -373,8 +387,17 @@ fun MealRaterScreen(
                                         .fillMaxSize()
                                         .testTag("unrated_meals_grid")
                                 ) {
+                                    if (currentMeals.isEmpty() && futureMeals.isNotEmpty()) {
+                                        item(
+                                            key = "delivered_caught_up_banner",
+                                            span = { GridItemSpan(maxLineSpan) }
+                                        ) {
+                                            DeliveredCaughtUpCard()
+                                        }
+                                    }
+
                                     items(
-                                        items = filteredMeals,
+                                        items = currentMeals,
                                         key = { it.uniqueId }
                                     ) { meal ->
                                         UnratedMealCard(
@@ -383,6 +406,35 @@ fun MealRaterScreen(
                                             onCardClick = { viewModel.selectMealForRating(meal) },
                                             onOpenRecipe = openRecipeSafe
                                         )
+                                    }
+
+                                    if (futureMeals.isNotEmpty()) {
+                                        item(
+                                            key = "future_meals_header",
+                                            span = { GridItemSpan(maxLineSpan) }
+                                        ) {
+                                            FutureMealsHeader(
+                                                count = futureMeals.size,
+                                                expanded = futureMealsExpanded,
+                                                onToggle = {
+                                                    futureMealsExpanded = !futureMealsExpanded
+                                                }
+                                            )
+                                        }
+
+                                        if (futureMealsExpanded) {
+                                            items(
+                                                items = futureMeals,
+                                                key = { it.uniqueId }
+                                            ) { meal ->
+                                                UnratedMealCard(
+                                                    meal = meal,
+                                                    imageState = imageStates[meal.imageCacheKey],
+                                                    onCardClick = { viewModel.selectMealForRating(meal) },
+                                                    onOpenRecipe = openRecipeSafe
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -399,8 +451,16 @@ fun MealRaterScreen(
                                         .fillMaxSize()
                                         .testTag("unrated_meals_list")
                                 ) {
+                                    if (currentMeals.isEmpty() && futureMeals.isNotEmpty()) {
+                                        item(key = "delivered_caught_up_banner") {
+                                            DeliveredCaughtUpCard(
+                                                modifier = Modifier.widthIn(max = 600.dp)
+                                            )
+                                        }
+                                    }
+
                                     items(
-                                        items = filteredMeals,
+                                        items = currentMeals,
                                         key = { it.uniqueId }
                                     ) { meal ->
                                         UnratedMealCard(
@@ -410,6 +470,34 @@ fun MealRaterScreen(
                                             onOpenRecipe = openRecipeSafe,
                                             modifier = Modifier.widthIn(max = 600.dp)
                                         )
+                                    }
+
+                                    if (futureMeals.isNotEmpty()) {
+                                        item(key = "future_meals_header") {
+                                            FutureMealsHeader(
+                                                count = futureMeals.size,
+                                                expanded = futureMealsExpanded,
+                                                onToggle = {
+                                                    futureMealsExpanded = !futureMealsExpanded
+                                                },
+                                                modifier = Modifier.widthIn(max = 600.dp)
+                                            )
+                                        }
+
+                                        if (futureMealsExpanded) {
+                                            items(
+                                                items = futureMeals,
+                                                key = { it.uniqueId }
+                                            ) { meal ->
+                                                UnratedMealCard(
+                                                    meal = meal,
+                                                    imageState = imageStates[meal.imageCacheKey],
+                                                    onCardClick = { viewModel.selectMealForRating(meal) },
+                                                    onOpenRecipe = openRecipeSafe,
+                                                    modifier = Modifier.widthIn(max = 600.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -572,6 +660,140 @@ private fun SingleLineFilterPill(
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
             )
+        }
+    }
+}
+
+@Composable
+private fun FutureMealsHeader(
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "future_meals_chevron"
+    )
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onToggle)
+            .testTag("future_meals_header"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.CalendarMonth,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.future_meals_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.future_meals_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = count.toString(),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse future meals" else "Expand future meals",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .rotate(chevronRotation)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeliveredCaughtUpCard(
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("delivered_caught_up_card"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CheckCircle,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(24.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.delivered_caught_up_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = stringResource(R.string.delivered_caught_up_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                )
+            }
         }
     }
 }

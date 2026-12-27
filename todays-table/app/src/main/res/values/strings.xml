@@ -20,6 +20,10 @@
     <string name="action_cancel">Cancel</string>
     <string name="empty_queue_title">All Caught Up!</string>
     <string name="empty_queue_subtitle">Every meal in your HelloFresh and YellowPicnic tabs has been rated and sorted.</string>
+    <string name="future_meals_title">Future Meals</string>
+    <string name="future_meals_subtitle">Not yet delivered</string>
+    <string name="delivered_caught_up_title">No Delivered Meals Waiting</string>
+    <string name="delivered_caught_up_subtitle">Everything delivered so far is rated. Upcoming weeks are tucked below.</string>
     <string name="error_loading_title">Couldn\u2019t Reach Google Sheet</string>
     <string name="action_retry">Try Again</string>
     <string name="settings_sheet_title">Google Sheet &amp; Web App</string>

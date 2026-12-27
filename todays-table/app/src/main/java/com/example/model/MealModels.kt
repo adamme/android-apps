@@ -83,6 +83,15 @@ data class UnratedMeal(
         }
 
     /**
+     * Returns true when this meal's delivery date is strictly after [todayKey] (YYYYMMDD),
+     * meaning the box/week has not been delivered yet.
+     */
+    fun isFutureDelivery(todayKey: Int = currentDateKey()): Boolean {
+        val sortKey = deliveryWeekSortKey
+        return sortKey != 0 && sortKey > todayKey
+    }
+
+    /**
      * Cleans up accidental duplicated trailing phrases in sheet titles for display,
      * while preserving [meal] untouched for POST submission.
      */
@@ -103,6 +112,14 @@ data class UnratedMeal(
             }
             return trimmed
         }
+
+    companion object {
+        fun currentDateKey(calendar: Calendar = Calendar.getInstance()): Int {
+            return calendar.get(Calendar.YEAR) * 10000 +
+                (calendar.get(Calendar.MONTH) + 1) * 100 +
+                calendar.get(Calendar.DAY_OF_MONTH)
+        }
+    }
 }
 
 data class RaterNames(
