@@ -269,24 +269,23 @@ function fetchHelloFreshMealsAndDeliveries() {
   // Grab up to the next 4 upcoming future delivery weeks
   const targetDeliveries = futureDeliveries.slice(0, 4);
 
-  // Also grab recent delivered weeks (deliveryDate <= today, not skipped/cancelled/paused) for History counts
-  const cancelledStates = ["SKIPPED", "CANCELLED", "CANCELED", "PAUSED"];
-  const deliveredDeliveries = items
-    .filter(function (item) {
-      if (configuredSubId && String(item.subscriptionId) !== configuredSubId) return false;
-      const state = String(item.state || item.status || "").toUpperCase();
-      if (!state || cancelledStates.indexOf(state) !== -1 || item.deliveryBlocked) return false;
-      const deliveryDate = String(item.deliveryDate || "").slice(0, 10);
-      return Boolean(deliveryDate) && deliveryDate <= todayStr;
-    })
-    .sort(function (a, b) {
-      return String(b.deliveryDate || "").localeCompare(String(a.deliveryDate || ""));
-    })
-    .slice(0, 8);
+  // Also grab recent delivered weeks from /gw/my-deliveries/past-deliveries for History counts
+  const deliveredHistoryEntries = [];
+  try {
+    let subIdForPast = configuredSubId;
+    if (!subIdForPast && items.length > 0 && items[0].subscriptionId) {
+      subIdForPast = String(items[0].subscriptionId);
+    }
+    const pastResult = fetchHelloFreshPastDeliveriesPages(accessToken, subIdForPast, 2, null);
+    for (let p = 0; p < pastResult.entries.length; p++) {
+      deliveredHistoryEntries.push(pastResult.entries[p]);
+    }
+  } catch (pastErr) {
+    Logger.log("Warning: failed to fetch recent HelloFresh past deliveries: " + pastErr.message);
+  }
 
   const selectedMeals = [];
   const seenKeys = new Set();
-  const deliveredHistoryEntries = [];
   let successfulWeeks = 0;
   let lastMenuError = null;
 
@@ -415,25 +414,6 @@ function fetchHelloFreshMealsAndDeliveries() {
     }
   }
 
-  for (let d = 0; d < deliveredDeliveries.length; d++) {
-    const delivery = deliveredDeliveries[d];
-    const picked = fetchMenuSelectionsForDelivery(delivery);
-    if (!picked) continue;
-    for (let i = 0; i < picked.length; i++) {
-      const item = picked[i];
-      deliveredHistoryEntries.push({
-        date: item.deliveryDate,
-        service: "HelloFresh",
-        meal: item.name,
-        deliveryId: "hf:" + String(item.week || item.deliveryDate),
-        recipeUrl: item.recipeUrl,
-        recipeKey: typeof buildHistoryRecipeKey === "function"
-          ? buildHistoryRecipeKey("HelloFresh", item.name, item.id || item.recipeUrl)
-          : ""
-      });
-    }
-  }
-
   if (targetDeliveries.length > 0 && successfulWeeks === 0 && lastMenuError) {
     throw new Error(lastMenuError);
   }
@@ -554,4 +534,308 @@ function getHelloFreshAccessToken(scriptProps) {
   }
 
   return tokenData.access_token;
+}
+
+/**
+ * Converts an ISO week string like "2025-W14" into a YYYY-MM-DD date (Monday of that week)
+ * when a past-deliveries response omits an explicit deliveryDate.
+ */
+function isoWeekToDateString(isoWeek) {
+  const m = String(isoWeek || "").trim().match(/^(\d{4})-W(\d{1,2})$/i);
+  if (!m) return "";
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  if (!year || week < 1 || week > 53) return "";
+  // Jan 4 is always in ISO week 1
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const dayOfWeek = jan4.getUTCDay() || 7; // 1 (Mon) .. 7 (Sun)
+  const week1Monday = new Date(jan4.getTime() - (dayOfWeek - 1) * 86400000);
+  const target = new Date(week1Monday.getTime() + (week - 1) * 7 * 86400000);
+  const y = target.getUTCFullYear();
+  const mo = String(target.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(target.getUTCDate()).padStart(2, "0");
+  return y + "-" + mo + "-" + d;
+}
+
+/**
+ * Resolves all HelloFresh subscription IDs for the authenticated customer.
+ */
+function fetchHelloFreshSubscriptionIds(accessToken, configuredSubId) {
+  const ids = [];
+  if (configuredSubId) ids.push(String(configuredSubId));
+  const headers = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Authorization": "Bearer " + accessToken,
+    "Accept": "application/json"
+  };
+  try {
+    const subResp = UrlFetchApp.fetch(
+      HELLOFRESH_BASE_GW_URL + "/api/customers/me/subscriptions?country=US&locale=en-US",
+      { method: "get", muteHttpExceptions: true, headers: headers }
+    );
+    if (subResp.getResponseCode() === 200) {
+      const subData = JSON.parse(subResp.getContentText());
+      const items = subData.items || (Array.isArray(subData) ? subData : []);
+      for (let i = 0; i < items.length; i++) {
+        const sid = items[i] && items[i].id ? String(items[i].id) : "";
+        if (sid && ids.indexOf(sid) === -1) ids.push(sid);
+      }
+    }
+  } catch (_) {}
+
+  if (ids.length === 0) {
+    try {
+      const delResp = UrlFetchApp.fetch(
+        HELLOFRESH_BASE_GW_URL + "/api/customers/me/deliveries?country=US&locale=en-US",
+        { method: "get", muteHttpExceptions: true, headers: headers }
+      );
+      if (delResp.getResponseCode() === 200) {
+        const delData = JSON.parse(delResp.getContentText());
+        const items = delData.items || [];
+        for (let i = 0; i < items.length; i++) {
+          const sid = items[i] && items[i].subscriptionId ? String(items[i].subscriptionId) : "";
+          if (sid && ids.indexOf(sid) === -1) ids.push(sid);
+        }
+      }
+    } catch (_) {}
+  }
+  return ids;
+}
+
+/**
+ * Walks HelloFresh's /gw/my-deliveries/past-deliveries cursor (nextWeek -> from=...)
+ * to collect delivered past weeks, meals, and add-ons.
+ */
+function fetchHelloFreshPastDeliveriesPages(accessToken, subscriptionId, maxPages, startFromWeek) {
+  const pageLimit = Math.max(1, Number(maxPages) || 40);
+  const headers = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Authorization": "Bearer " + accessToken,
+    "Accept": "application/json"
+  };
+  const todayStr = Utilities.formatDate(
+    new Date(),
+    Session.getScriptTimeZone() || "America/New_York",
+    "yyyy-MM-dd"
+  );
+
+  const entries = [];
+  const imageByRecipeKey = {};
+  const seenCursors = new Set();
+  const seenWeekIds = new Set();
+  let cursor = startFromWeek ? String(startFromWeek).trim() : "";
+  let pagesFetched = 0;
+  let weeksFound = 0;
+  let nextWeekCursor = null;
+  let lastHttpStatus = 0;
+  let sampleWeekKeys = null;
+  let sampleMealKeys = null;
+
+  for (let p = 0; p < pageLimit; p++) {
+    if (cursor && seenCursors.has(cursor)) break;
+    if (cursor) seenCursors.add(cursor);
+
+    const params = ["country=US", "locale=en-US"];
+    if (subscriptionId) params.push("subscription=" + encodeURIComponent(subscriptionId));
+    if (cursor) params.push("from=" + encodeURIComponent(cursor));
+    const url = HELLOFRESH_BASE_GW_URL + "/my-deliveries/past-deliveries?" + params.join("&");
+
+    const resp = UrlFetchApp.fetch(url, {
+      method: "get",
+      muteHttpExceptions: true,
+      headers: headers
+    });
+    lastHttpStatus = resp.getResponseCode();
+    if (lastHttpStatus !== 200) {
+      Logger.log("HelloFresh past-deliveries HTTP " + lastHttpStatus + ": " + resp.getContentText().slice(0, 300));
+      break;
+    }
+
+    pagesFetched++;
+    const data = JSON.parse(resp.getContentText());
+    const weeks = data.weeks || data.items || [];
+    if (weeks.length === 0) {
+      nextWeekCursor = null;
+      break;
+    }
+
+    for (let w = 0; w < weeks.length; w++) {
+      const wk = weeks[w];
+      if (!wk) continue;
+      if (!sampleWeekKeys) sampleWeekKeys = Object.keys(wk);
+
+      const weekId = String(wk.week || wk.id || "").trim();
+      const subForWeek = String(wk.subscriptionId || subscriptionId || "").trim();
+      const weekDedup = subForWeek + "|" + weekId;
+      if (weekId && seenWeekIds.has(weekDedup)) continue;
+      if (weekId) seenWeekIds.add(weekDedup);
+
+      const state = String(wk.state || wk.status || "").toUpperCase();
+      if (state && ["SKIPPED", "CANCELLED", "CANCELED", "PAUSED"].indexOf(state) !== -1) {
+        continue;
+      }
+
+      const rawDate = String(wk.deliveryDate || wk.date || wk.deliveredAt || "").slice(0, 10);
+      const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : isoWeekToDateString(weekId);
+      if (isoDate && isoDate > todayStr) continue;
+
+      weeksFound++;
+      const deliveryId = "hf:" + (weekId || isoDate);
+      const rawMeals = [].concat(wk.meals || [], wk.addons || [], wk.addOns || []);
+
+      for (let m = 0; m < rawMeals.length; m++) {
+        const item = rawMeals[m];
+        if (!item) continue;
+        const rec = item.recipe || item;
+        if (!sampleMealKeys) sampleMealKeys = Object.keys(rec);
+
+        const name = String(rec.name || rec.title || item.name || item.title || "").replace(/\s+/g, " ").trim();
+        if (!name) continue;
+        const recId = String(rec.id || rec.recipeId || item.recipeId || item.id || "").trim();
+        const recipeUrl = buildHelloFreshRecipeUrl(rec);
+        const recipeKey = typeof buildHistoryRecipeKey === "function"
+          ? buildHistoryRecipeKey("HelloFresh", name, recId || recipeUrl)
+          : "";
+        const img = typeof buildHelloFreshCdnImageUrl === "function"
+          ? buildHelloFreshCdnImageUrl(rec.imagePath || rec.image || rec.imageUrl || item.imagePath || item.image || item.imageUrl)
+          : (rec.image || rec.imageUrl || null);
+        if (img && recipeKey && !imageByRecipeKey[recipeKey]) {
+          imageByRecipeKey[recipeKey] = img;
+        }
+        if (img) {
+          imageByRecipeKey["name:" + normalizeMealName(name)] = img;
+        }
+
+        entries.push({
+          date: isoDate,
+          service: "HelloFresh",
+          meal: name,
+          deliveryId: deliveryId,
+          imageUrl: img || "",
+          recipeUrl: recipeUrl || "",
+          recipeKey: recipeKey
+        });
+      }
+    }
+
+    nextWeekCursor = data.nextWeek ? String(data.nextWeek).trim() : null;
+    if (!nextWeekCursor) break;
+    cursor = nextWeekCursor;
+  }
+
+  return {
+    pagesFetched: pagesFetched,
+    weeksFound: weeksFound,
+    entries: entries,
+    imageByRecipeKey: imageByRecipeKey,
+    nextWeekCursor: nextWeekCursor,
+    lastHttpStatus: lastHttpStatus,
+    sampleWeekKeys: sampleWeekKeys,
+    sampleMealKeys: sampleMealKeys
+  };
+}
+
+/**
+ * Fetches all past delivered HelloFresh weeks as far back as HelloFresh's
+ * /gw/my-deliveries/past-deliveries endpoint provides, across all subscriptions,
+ * and logs them into the History tab (replacing synthetic backfill rows within ±14 days).
+ */
+function importFullHelloFreshHistory(ss, maxPagesPerRun) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const pageLimit = Math.max(1, Number(maxPagesPerRun) || 50);
+  const scriptProps = PropertiesService.getScriptProperties();
+  const configuredSubId =
+    (scriptProps.getProperty("HELLOFRESH_SUBSCRIPTION_ID") ||
+      HELLOFRESH_DEFAULT_SUBSCRIPTION_ID ||
+      "").trim();
+  const accessToken = getHelloFreshAccessToken(scriptProps);
+
+  const subIds = fetchHelloFreshSubscriptionIds(accessToken, configuredSubId);
+  const targetSubs = subIds.length > 0 ? subIds : [""];
+
+  const allEntries = [];
+  const allImageByKey = {};
+  let totalPages = 0;
+  let totalWeeks = 0;
+  let remainingCursors = [];
+  let lastHttpStatus = 0;
+  let sampleWeekKeys = null;
+  let sampleMealKeys = null;
+
+  for (let s = 0; s < targetSubs.length; s++) {
+    const res = fetchHelloFreshPastDeliveriesPages(accessToken, targetSubs[s], pageLimit, null);
+    totalPages += res.pagesFetched;
+    totalWeeks += res.weeksFound;
+    lastHttpStatus = res.lastHttpStatus;
+    if (!sampleWeekKeys && res.sampleWeekKeys) sampleWeekKeys = res.sampleWeekKeys;
+    if (!sampleMealKeys && res.sampleMealKeys) sampleMealKeys = res.sampleMealKeys;
+    if (res.nextWeekCursor) remainingCursors.push(res.nextWeekCursor);
+    for (let i = 0; i < res.entries.length; i++) {
+      allEntries.push(res.entries[i]);
+    }
+    for (const k of Object.keys(res.imageByRecipeKey)) {
+      if (!allImageByKey[k]) allImageByKey[k] = res.imageByRecipeKey[k];
+    }
+  }
+
+  const writeRes = typeof appendDeliveredHistoryEntries === "function"
+    ? appendDeliveredHistoryEntries(spreadsheet, allEntries, {
+        replaceSyntheticWithinDays: 14,
+        returnDetails: true
+      })
+    : { added: 0, replaced: 0 };
+
+  // Also backfill any still-missing Image URLs on the HelloFresh sheet using past-delivery photos
+  let extraImagesFilled = 0;
+  try {
+    const hfSheet = getSheetForTab(spreadsheet, "HelloFresh");
+    if (hfSheet && hfSheet.getLastRow() >= 2 && typeof findOrCreateImageUrlColumn === "function") {
+      const imgCol = findOrCreateImageUrlColumn(hfSheet);
+      const maxRows = hfSheet.getLastRow() - 1;
+      const names = hfSheet.getRange(2, 2, maxRows, 1).getDisplayValues();
+      const rich = hfSheet.getRange(2, 2, maxRows, 1).getRichTextValues();
+      const imgs = hfSheet.getRange(2, imgCol, maxRows, 1).getDisplayValues();
+      let dirty = false;
+      for (let i = 0; i < maxRows; i++) {
+        if (String(imgs[i][0] || "").trim()) continue;
+        const mName = String(names[i][0] || "").trim();
+        if (!mName) continue;
+        const link = rich[i][0] ? rich[i][0].getLinkUrl() : null;
+        const rKey = typeof buildHistoryRecipeKey === "function"
+          ? buildHistoryRecipeKey("HelloFresh", mName, link)
+          : "";
+        const found = allImageByKey[rKey] || allImageByKey["name:" + normalizeMealName(mName)] || null;
+        if (found) {
+          imgs[i][0] = found;
+          dirty = true;
+          extraImagesFilled++;
+        }
+      }
+      if (dirty) {
+        hfSheet.getRange(2, imgCol, maxRows, 1).setValues(imgs);
+      }
+    }
+  } catch (_) {}
+
+  const dates = allEntries
+    .map(function (e) { return e.date; })
+    .filter(Boolean)
+    .sort();
+
+  return {
+    subscriptionsChecked: targetSubs.length,
+    pagesFetched: totalPages,
+    deliveredWeeksFound: totalWeeks,
+    mealsFoundTotal: allEntries.length,
+    historyRowsAdded: writeRes.added,
+    syntheticRowsReplaced: writeRes.replaced,
+    historyMetaUpdated: writeRes.metaUpdated || 0,
+    extraImagesFilled: extraImagesFilled,
+    remainingCursors: remainingCursors,
+    lastHttpStatus: lastHttpStatus,
+    oldestDeliveryDate: dates.length > 0 ? dates[0] : null,
+    newestDeliveryDate: dates.length > 0 ? dates[dates.length - 1] : null,
+    sampleWeekKeys: sampleWeekKeys,
+    sampleMealKeys: sampleMealKeys
+  };
 }

@@ -662,3 +662,217 @@ function findFirstMealRow(sheet) {
 
   return Math.max(headerRow + 1, 3);
 }
+
+/**
+ * Logs into YellowPicnic, crawls all paginated /account/orders/<page>/ pages as far back
+ * as available, skips order IDs already recorded in History, batch-fetches order pages via
+ * UrlFetchApp.fetchAll, and logs all delivered meals into the History tab.
+ */
+function importFullYellowPicnicHistory(ss, maxOrdersPerRun) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const limitOrders = Math.max(1, Number(maxOrdersPerRun) || 60);
+  const scriptProps = PropertiesService.getScriptProperties();
+  const username = (scriptProps.getProperty("YELLOW_PICNIC_USERNAME") || "").trim();
+  const password = (scriptProps.getProperty("YELLOW_PICNIC_PASSWORD") || "").trim();
+  if (!username || !password) {
+    throw new Error("Missing YELLOW_PICNIC_USERNAME or YELLOW_PICNIC_PASSWORD in Script Properties.");
+  }
+
+  const cookieJar = {};
+  const getResp = UrlFetchApp.fetch(YELLOW_PICNIC_ACCOUNT_URL, {
+    method: "get",
+    followRedirects: true,
+    muteHttpExceptions: true,
+    headers: {
+      "User-Agent": BROWSER_USER_AGENT,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9"
+    }
+  });
+  mergeSetCookies(cookieJar, getResp.getAllHeaders());
+  const loginPageHtml = getResp.getContentText();
+  const nonceMatch =
+    loginPageHtml.match(/name=["']woocommerce-login-nonce["'][^>]*value=["']([^"']+)["']/i) ||
+    loginPageHtml.match(/id=["']woocommerce-login-nonce["'][^>]*value=["']([^"']+)["']/i) ||
+    loginPageHtml.match(/value=["']([^"']+)["'][^>]*name=["']woocommerce-login-nonce["']/i);
+  if (!nonceMatch || !nonceMatch[1]) {
+    throw new Error("Could not find woocommerce-login-nonce on YellowPicnic login page.");
+  }
+
+  const postResp = UrlFetchApp.fetch(YELLOW_PICNIC_ACCOUNT_URL, {
+    method: "post",
+    payload: {
+      "username": username,
+      "password": password,
+      "rememberme": "forever",
+      "woocommerce-login-nonce": nonceMatch[1],
+      "_wp_http_referer": "/account/",
+      "login": "Log in"
+    },
+    followRedirects: false,
+    muteHttpExceptions: true,
+    headers: {
+      "User-Agent": BROWSER_USER_AGENT,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Cookie": formatCookieHeader(cookieJar),
+      "Origin": "https://yellowpicnic.com",
+      "Referer": YELLOW_PICNIC_ACCOUNT_URL
+    }
+  });
+  mergeSetCookies(cookieJar, postResp.getAllHeaders());
+
+  const authHeaders = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Cookie": formatCookieHeader(cookieJar),
+    "Referer": YELLOW_PICNIC_ACCOUNT_URL
+  };
+
+  // Crawl paginated WooCommerce orders list: /account/orders/, /account/orders/2/, /account/orders/3/, ...
+  const allOrderEntries = []; // [{ orderId, orderUrl }]
+  const seenOrderIds = new Set();
+  let pagesCrawled = 0;
+
+  for (let page = 1; page <= 50; page++) {
+    const pageUrl = page === 1
+      ? YELLOW_PICNIC_ACCOUNT_URL + "orders/"
+      : YELLOW_PICNIC_ACCOUNT_URL + "orders/" + page + "/";
+    const resp = UrlFetchApp.fetch(pageUrl, {
+      method: "get",
+      followRedirects: true,
+      muteHttpExceptions: true,
+      headers: authHeaders
+    });
+    if (resp.getResponseCode() !== 200) break;
+    const html = resp.getContentText();
+    if (page === 1 && /name=["']woocommerce-login-nonce["']/i.test(html)) {
+      throw new Error("YellowPicnic login failed while fetching order history.");
+    }
+    pagesCrawled++;
+
+    const orderLinkRegex = /https?:\/\/yellowpicnic\.com\/account\/view-order\/(\d+)\/?/gi;
+    let m;
+    let foundNewOnPage = 0;
+    while ((m = orderLinkRegex.exec(html)) !== null) {
+      const orderId = m[1];
+      if (!seenOrderIds.has(orderId)) {
+        seenOrderIds.add(orderId);
+        allOrderEntries.push({ orderId: orderId, orderUrl: m[0] });
+        foundNewOnPage++;
+      }
+    }
+    if (foundNewOnPage === 0) break;
+  }
+
+  const loggedDeliveryIds = typeof getLoggedHistoryDeliveryIds === "function"
+    ? getLoggedHistoryDeliveryIds(spreadsheet, "YellowPicnic")
+    : new Set();
+
+  const unloggedOrders = allOrderEntries.filter(function (o) {
+    return !loggedDeliveryIds.has("yp:order-" + o.orderId);
+  });
+
+  const targetOrders = unloggedOrders.slice(0, limitOrders);
+  const todayIso = typeof getTodayIsoString === "function"
+    ? getTodayIsoString()
+    : Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "America/New_York", "yyyy-MM-dd");
+
+  const historyEntries = [];
+  const parsedDates = [];
+  let deliveredOrdersCount = 0;
+  let skippedOrdersCount = 0;
+  const batchSize = 15;
+
+  for (let start = 0; start < targetOrders.length; start += batchSize) {
+    const slice = targetOrders.slice(start, start + batchSize);
+    const reqs = slice.map(function (o) {
+      return {
+        url: o.orderUrl,
+        method: "get",
+        followRedirects: true,
+        muteHttpExceptions: true,
+        headers: authHeaders
+      };
+    });
+    const resps = UrlFetchApp.fetchAll(reqs);
+    for (let r = 0; r < resps.length; r++) {
+      const orderMeta = slice[r];
+      const resp = resps[r];
+      if (!resp || resp.getResponseCode() !== 200) {
+        skippedOrdersCount++;
+        continue;
+      }
+      const orderHtml = resp.getContentText();
+      const statusMatch = orderHtml.match(/<mark[^>]*class=["'][^"']*order-status[^"']*["'][^>]*>([\s\S]*?)<\/mark>/i);
+      const statusText = statusMatch
+        ? decodeHtmlEntities(statusMatch[1].replace(/<[^>]+>/g, "")).trim().toLowerCase()
+        : "";
+      const isCancelled = /cancel|refund|fail|pending|trash/.test(statusText);
+
+      const dateMatch =
+        orderHtml.match(/<mark[^>]*class=["'][^"']*order-date[^"']*["'][^>]*>([\s\S]*?)<\/mark>/i) ||
+        orderHtml.match(/<time[^>]+datetime=["']([^"']+)["']/i);
+      const rawOrderDate = dateMatch
+        ? decodeHtmlEntities(dateMatch[1].replace(/<[^>]+>/g, "")).trim()
+        : "";
+      const parsedOrderDate = typeof parseDateToIsoAndDisplay === "function"
+        ? parseDateToIsoAndDisplay(rawOrderDate)
+        : { iso: "", display: rawOrderDate };
+      const isDelivered =
+        !isCancelled &&
+        (/completed|delivered/.test(statusText) ||
+          (Boolean(parsedOrderDate.iso) && parsedOrderDate.iso <= todayIso));
+
+      if (!isDelivered) {
+        skippedOrdersCount++;
+        continue;
+      }
+      deliveredOrdersCount++;
+      if (parsedOrderDate.iso) parsedDates.push(parsedOrderDate.iso);
+
+      const labelRegex = /<span[^>]*class=["'][^"']*ycwc-order-item-label[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
+      let m;
+      while ((m = labelRegex.exec(orderHtml)) !== null) {
+        const rawText = m[1].replace(/<[^>]+>/g, "");
+        const decoded = decodeHtmlEntities(rawText)
+          .replace(/\s+x\s+\d+\s*$/i, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (decoded) {
+          historyEntries.push({
+            date: parsedOrderDate.display || rawOrderDate || "",
+            service: "YellowPicnic",
+            meal: decoded,
+            deliveryId: "yp:order-" + orderMeta.orderId,
+            recipeKey: typeof buildHistoryRecipeKey === "function"
+              ? buildHistoryRecipeKey("YellowPicnic", decoded, "")
+              : ""
+          });
+        }
+      }
+    }
+  }
+
+  const writeRes = typeof appendDeliveredHistoryEntries === "function"
+    ? appendDeliveredHistoryEntries(spreadsheet, historyEntries, {
+        replaceSyntheticWithinDays: 14,
+        returnDetails: true
+      })
+    : { added: 0, replaced: 0 };
+
+  parsedDates.sort();
+  return {
+    pagesCrawled: pagesCrawled,
+    totalOrdersFound: allOrderEntries.length,
+    alreadyLoggedOrders: allOrderEntries.length - unloggedOrders.length,
+    ordersProcessedThisRun: targetOrders.length,
+    deliveredOrdersThisRun: deliveredOrdersCount,
+    skippedOrdersThisRun: skippedOrdersCount,
+    remainingOrders: Math.max(0, unloggedOrders.length - targetOrders.length),
+    mealsFoundThisRun: historyEntries.length,
+    historyRowsAdded: writeRes.added,
+    syntheticRowsReplaced: writeRes.replaced,
+    oldestOrderDate: parsedDates.length > 0 ? parsedDates[0] : null,
+    newestOrderDate: parsedDates.length > 0 ? parsedDates[parsedDates.length - 1] : null
+  };
+}

@@ -204,6 +204,10 @@ function doPost(e) {
       const result = backfillHistoryAndImages(body.maxLookups || 300);
       return jsonResponse({ success: true, result: result });
     }
+    if (body && body.action === "importFullHistory") {
+      const result = importFullAccountHistory(body);
+      return jsonResponse({ success: true, result: result });
+    }
     const { tab, rowNumber, meal, date, rater1, rater2, notes } = body;
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -495,11 +499,28 @@ function findOrCreateImageUrlColumn(sheet) {
 
 function getOrCreateHistorySheet(ss) {
   let sheet = getSheetForTab(ss, HISTORY_TAB_NAME);
-  if (sheet) return sheet;
-  sheet = ss.insertSheet(HISTORY_TAB_NAME);
-  const headers = ["Date", "Service", "Meal", "Delivery ID", "Recipe Key"];
-  sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight("bold");
-  sheet.setFrozenRows(1);
+  if (!sheet) {
+    sheet = ss.insertSheet(HISTORY_TAB_NAME);
+    const headers = ["Date", "Service", "Meal", "Delivery ID", "Recipe Key", "Image URL", "Recipe URL"];
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight("bold");
+    sheet.setFrozenRows(1);
+    try {
+      sheet.hideColumns(6, 2);
+    } catch (_) {}
+    return sheet;
+  }
+  const existingCols = sheet.getLastColumn();
+  if (existingCols < 7) {
+    if (existingCols < 6 || !String(sheet.getRange(1, 6).getDisplayValue() || "").trim()) {
+      sheet.getRange(1, 6).setValue("Image URL").setFontWeight("bold");
+    }
+    if (existingCols < 7 || !String(sheet.getRange(1, 7).getDisplayValue() || "").trim()) {
+      sheet.getRange(1, 7).setValue("Recipe URL").setFontWeight("bold");
+    }
+    try {
+      sheet.hideColumns(6, 2);
+    } catch (_) {}
+  }
   return sheet;
 }
 
@@ -701,48 +722,101 @@ function daysBetweenIsoDates(isoA, isoB) {
 }
 
 /**
+ * Returns a Set of Delivery IDs (Column D) already recorded in the History tab
+ * for a given service (or all services if serviceFilter is omitted).
+ */
+function getLoggedHistoryDeliveryIds(ss, serviceFilter) {
+  const result = new Set();
+  const historySheet = getSheetForTab(ss, HISTORY_TAB_NAME);
+  if (!historySheet || historySheet.getLastRow() < 2) return result;
+  const targetService = serviceFilter ? normalizeHistoryService(serviceFilter) : "";
+  const rows = historySheet.getRange(2, 2, historySheet.getLastRow() - 1, 3).getDisplayValues();
+  for (let i = 0; i < rows.length; i++) {
+    const svc = normalizeHistoryService(rows[i][0]);
+    const deliveryId = String(rows[i][2] || "").trim();
+    if (!deliveryId) continue;
+    if (!targetService || svc === targetService) {
+      result.add(deliveryId);
+    }
+  }
+  return result;
+}
+
+/**
  * Appends delivered meal occurrences to the History tab, ignoring future dates
  * and deduplicating by (Service, Delivery ID, Recipe Key) and (Service, Date, Recipe Key).
+ * When options.replaceSyntheticWithinDays > 0, replaces matching synthetic backfill/rated
+ * rows (including undated synthetic rows) with the real delivery row to avoid double counting.
  */
 function appendDeliveredHistoryEntries(ss, entries, options) {
   if (!entries || entries.length === 0) return 0;
   const opts = options || {};
   const matchNearbyDays = Number(opts.matchNearbyDays) || 0;
+  const replaceSyntheticWithinDays = Number(opts.replaceSyntheticWithinDays) || 0;
   const todayIso = getTodayIsoString();
   const historySheet = getOrCreateHistorySheet(ss);
 
-  const existingByDeliveryKey = new Set();
+  const existingByDeliveryKey = {}; // key -> rowIndex (0-based in existingRows)
   const existingByDateKey = new Set();
   const existingDatesByRecipe = {};
+  const syntheticRowsByRecipe = {}; // key -> [{ rowNum, iso, deliveryId, used }]
+  const rowReplacements = {}; // rowNum -> [date, service, meal, deliveryId, recipeKey, imageUrl, recipeUrl]
 
   const lastRow = historySheet.getLastRow();
+  let existingMetaCols = null; // [ [imageUrl, recipeUrl], ... ]
+  let metaDirty = false;
   if (lastRow >= 2) {
-    const existingRows = historySheet.getRange(2, 1, lastRow - 1, 5).getDisplayValues();
+    const existingRows = historySheet.getRange(2, 1, lastRow - 1, 7).getDisplayValues();
+    existingMetaCols = existingRows.map(function (r) {
+      return [String(r[5] || "").trim(), String(r[6] || "").trim()];
+    });
     for (let i = 0; i < existingRows.length; i++) {
       const row = existingRows[i];
+      const rowNum = i + 2;
       const dateInfo = parseDateToIsoAndDisplay(row[0]);
       const service = normalizeHistoryService(row[1]);
       const meal = String(row[2] || "").trim();
       const deliveryId = String(row[3] || "").trim();
       const recipeKey = String(row[4] || "").trim() || buildHistoryRecipeKey(service, meal, "");
       const normNameKey = service.toLowerCase() + ":" + normalizeHistoryMealText(meal);
+      const baseTitle = normalizeHistoryMealText(meal.split(/\s+(?:with|in\s+a|plus)\s+/i)[0]);
+      const baseNameKey = baseTitle ? service.toLowerCase() + ":" + baseTitle : "";
+      const isSynthetic = /^(?:backfill|rated):/i.test(deliveryId);
 
       if (deliveryId) {
-        existingByDeliveryKey.add(service + "|" + deliveryId + "|" + recipeKey);
-        existingByDeliveryKey.add(service + "|" + deliveryId + "|" + normNameKey);
+        existingByDeliveryKey[service + "|" + deliveryId + "|" + recipeKey] = i;
+        existingByDeliveryKey[service + "|" + deliveryId + "|" + normNameKey] = i;
       }
-      if (dateInfo.iso) {
+      if (dateInfo.iso && !isSynthetic) {
         existingByDateKey.add(service + "|" + dateInfo.iso + "|" + recipeKey);
         existingByDateKey.add(service + "|" + dateInfo.iso + "|" + normNameKey);
+      } else if (dateInfo.iso && replaceSyntheticWithinDays === 0) {
+        existingByDateKey.add(service + "|" + dateInfo.iso + "|" + recipeKey);
+        existingByDateKey.add(service + "|" + dateInfo.iso + "|" + normNameKey);
+      }
+
+      if (dateInfo.iso) {
         if (!existingDatesByRecipe[recipeKey]) existingDatesByRecipe[recipeKey] = [];
         existingDatesByRecipe[recipeKey].push(dateInfo.iso);
         if (!existingDatesByRecipe[normNameKey]) existingDatesByRecipe[normNameKey] = [];
         existingDatesByRecipe[normNameKey].push(dateInfo.iso);
       }
+
+      if (isSynthetic) {
+        const synObj = { rowNum: rowNum, iso: dateInfo.iso, deliveryId: deliveryId, used: false };
+        const synKeys = [recipeKey, normNameKey];
+        if (baseNameKey) synKeys.push(baseNameKey);
+        for (let k = 0; k < synKeys.length; k++) {
+          if (!syntheticRowsByRecipe[synKeys[k]]) syntheticRowsByRecipe[synKeys[k]] = [];
+          syntheticRowsByRecipe[synKeys[k]].push(synObj);
+        }
+      }
     }
   }
 
   const rowsToAppend = [];
+  let replacedCount = 0;
+  let metaUpdatedCount = 0;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     if (!entry || !entry.meal) continue;
@@ -757,14 +831,35 @@ function appendDeliveredHistoryEntries(ss, entries, options) {
     }
 
     const deliveryId = String(entry.deliveryId || "").trim();
-    const recipeKey = String(entry.recipeKey || "").trim() || buildHistoryRecipeKey(service, meal, entry.recipeUrl || "");
+    const recipeUrl = String(entry.recipeUrl || "").trim();
+    const imageUrl = String(entry.imageUrl || "").trim();
+    const recipeKey = String(entry.recipeKey || "").trim() || buildHistoryRecipeKey(service, meal, recipeUrl);
     const normNameKey = service.toLowerCase() + ":" + normalizeHistoryMealText(meal);
+    const baseTitle = normalizeHistoryMealText(meal.split(/\s+(?:with|in\s+a|plus)\s+/i)[0]);
+    const baseNameKey = baseTitle ? service.toLowerCase() + ":" + baseTitle : "";
 
     if (deliveryId) {
-      if (
-        existingByDeliveryKey.has(service + "|" + deliveryId + "|" + recipeKey) ||
-        existingByDeliveryKey.has(service + "|" + deliveryId + "|" + normNameKey)
-      ) {
+      const k1 = service + "|" + deliveryId + "|" + recipeKey;
+      const k2 = service + "|" + deliveryId + "|" + normNameKey;
+      const existingIdx = existingByDeliveryKey[k1] !== undefined
+        ? existingByDeliveryKey[k1]
+        : existingByDeliveryKey[k2];
+      if (existingIdx !== undefined) {
+        if (existingMetaCols && existingIdx >= 0 && existingIdx < existingMetaCols.length) {
+          let rowChanged = false;
+          if (imageUrl && !existingMetaCols[existingIdx][0]) {
+            existingMetaCols[existingIdx][0] = imageUrl;
+            rowChanged = true;
+          }
+          if (recipeUrl && !existingMetaCols[existingIdx][1]) {
+            existingMetaCols[existingIdx][1] = recipeUrl;
+            rowChanged = true;
+          }
+          if (rowChanged) {
+            metaDirty = true;
+            metaUpdatedCount++;
+          }
+        }
         continue;
       }
     }
@@ -789,8 +884,8 @@ function appendDeliveredHistoryEntries(ss, entries, options) {
     }
 
     if (deliveryId) {
-      existingByDeliveryKey.add(service + "|" + deliveryId + "|" + recipeKey);
-      existingByDeliveryKey.add(service + "|" + deliveryId + "|" + normNameKey);
+      existingByDeliveryKey[service + "|" + deliveryId + "|" + recipeKey] = -1;
+      existingByDeliveryKey[service + "|" + deliveryId + "|" + normNameKey] = -1;
     }
     if (dateInfo.iso) {
       existingByDateKey.add(service + "|" + dateInfo.iso + "|" + recipeKey);
@@ -799,20 +894,102 @@ function appendDeliveredHistoryEntries(ss, entries, options) {
       existingDatesByRecipe[recipeKey].push(dateInfo.iso);
     }
 
-    rowsToAppend.push([
+    const rowValues = [
       dateInfo.display || String(entry.date || ""),
       service,
       meal,
       deliveryId,
-      recipeKey
-    ]);
+      recipeKey,
+      imageUrl,
+      recipeUrl
+    ];
+
+    // If this is a real delivery row, upgrade any matching synthetic backfill/rated row instead of duplicating it
+    let upgradedSynthetic = false;
+    if (replaceSyntheticWithinDays > 0 && !/^(?:backfill|rated):/i.test(deliveryId)) {
+      const synCandidates = [].concat(
+        syntheticRowsByRecipe[recipeKey] || [],
+        syntheticRowsByRecipe[normNameKey] || [],
+        baseNameKey ? (syntheticRowsByRecipe[baseNameKey] || []) : []
+      );
+      let bestSyn = null;
+      let bestDist = 99999;
+      for (let s = 0; s < synCandidates.length; s++) {
+        const syn = synCandidates[s];
+        if (!syn || syn.used) continue;
+        if (!syn.iso) {
+          // Undated synthetic row (e.g. "varies") — always replace with real delivery
+          bestSyn = syn;
+          bestDist = 0;
+          break;
+        }
+        if (dateInfo.iso) {
+          const dist = daysBetweenIsoDates(dateInfo.iso, syn.iso);
+          if (dist <= replaceSyntheticWithinDays && dist < bestDist) {
+            bestDist = dist;
+            bestSyn = syn;
+          }
+        }
+      }
+      if (bestSyn) {
+        bestSyn.used = true;
+        rowReplacements[bestSyn.rowNum] = rowValues;
+        upgradedSynthetic = true;
+        replacedCount++;
+      }
+    }
+
+    if (!upgradedSynthetic) {
+      rowsToAppend.push(rowValues);
+    }
+  }
+
+  if (metaDirty && existingMetaCols && existingMetaCols.length > 0) {
+    historySheet.getRange(2, 6, existingMetaCols.length, 2).setValues(existingMetaCols);
+  }
+
+  const replacementRowNums = Object.keys(rowReplacements).map(Number);
+  for (let i = 0; i < replacementRowNums.length; i++) {
+    const rNum = replacementRowNums[i];
+    historySheet.getRange(rNum, 1, 1, 7).setValues([rowReplacements[rNum]]);
   }
 
   if (rowsToAppend.length > 0) {
-    historySheet.getRange(historySheet.getLastRow() + 1, 1, rowsToAppend.length, 5).setValues(rowsToAppend);
+    historySheet.getRange(historySheet.getLastRow() + 1, 1, rowsToAppend.length, 7).setValues(rowsToAppend);
+  }
+  if (rowsToAppend.length > 0 || replacementRowNums.length > 0 || metaDirty) {
     invalidateHistoryCache();
   }
-  return rowsToAppend.length;
+  return opts.returnDetails
+    ? { added: rowsToAppend.length, replaced: replacedCount, metaUpdated: metaUpdatedCount }
+    : rowsToAppend.length;
+}
+
+/**
+ * Orchestrates full historical delivery import from HelloFresh and YellowPicnic accounts.
+ * Resumable: skips delivery weeks / order IDs already recorded in the History tab.
+ */
+function importFullAccountHistory(options) {
+  const opts = options || {};
+  const service = String(opts.service || "all").toLowerCase();
+  const maxHelloFreshWeeks = Math.max(1, Number(opts.maxHelloFreshWeeks) || 60);
+  const maxYellowPicnicOrders = Math.max(1, Number(opts.maxYellowPicnicOrders) || 60);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  getOrCreateHistorySheet(ss);
+
+  const summary = {};
+  if (service === "all" || service === "hellofresh") {
+    if (typeof importFullHelloFreshHistory === "function") {
+      summary.helloFresh = importFullHelloFreshHistory(ss, maxHelloFreshWeeks);
+    }
+  }
+  if (service === "all" || service === "yellowpicnic") {
+    if (typeof importFullYellowPicnicHistory === "function") {
+      summary.yellowPicnic = importFullYellowPicnicHistory(ss, maxYellowPicnicOrders);
+    }
+  }
+  invalidateHistoryCache();
+  return summary;
 }
 
 function getHistoryPayload(ss, forceRefresh) {
@@ -914,7 +1091,8 @@ function getHistoryPayload(ss, forceRefresh) {
   const historySheet = getSheetForTab(ss, HISTORY_TAB_NAME);
 
   if (historySheet && historySheet.getLastRow() >= 2) {
-    const hRows = historySheet.getRange(2, 1, historySheet.getLastRow() - 1, 5).getDisplayValues();
+    const hCols = Math.min(Math.max(historySheet.getLastColumn(), 5), 7);
+    const hRows = historySheet.getRange(2, 1, historySheet.getLastRow() - 1, hCols).getDisplayValues();
     for (let i = 0; i < hRows.length; i++) {
       const row = hRows[i];
       const mealName = String(row[2] || "").trim();
@@ -924,6 +1102,8 @@ function getHistoryPayload(ss, forceRefresh) {
       if (dateInfo.iso && dateInfo.iso > todayIso) continue;
 
       const rawRecipeKey = String(row[4] || "").trim() || buildHistoryRecipeKey(service, mealName, "");
+      const rowImg = hCols >= 6 ? String(row[5] || "").trim() : "";
+      const rowRecipeUrl = hCols >= 7 ? String(row[6] || "").trim() : "";
       const master = findMaster(service, mealName, rawRecipeKey);
       const canonicalKey = master ? master.recipeKey : rawRecipeKey;
 
@@ -937,6 +1117,8 @@ function getHistoryPayload(ss, forceRefresh) {
         date: dateInfo.display,
         dateSortKey: dateInfo.sortKey,
         canonicalKey: canonicalKey,
+        imageUrl: rowImg || null,
+        recipeUrl: rowRecipeUrl || null,
         master: master
       });
     }
@@ -997,8 +1179,10 @@ function getHistoryPayload(ss, forceRefresh) {
     if (count > 1 && datesByRecipe[occ.canonicalKey] && datesByRecipe[occ.canonicalKey].length > 1) {
       item.allDates = datesByRecipe[occ.canonicalKey];
     }
-    if (master && master.recipeUrl) item.recipeUrl = master.recipeUrl;
-    if (master && master.imageUrl) item.imageUrl = master.imageUrl;
+    const resolvedRecipeUrl = (master && master.recipeUrl) || occ.recipeUrl || null;
+    const resolvedImageUrl = (master && master.imageUrl) || occ.imageUrl || null;
+    if (resolvedRecipeUrl) item.recipeUrl = resolvedRecipeUrl;
+    if (resolvedImageUrl) item.imageUrl = resolvedImageUrl;
     if (master && master.rater1Name && master.rater1Name !== topRater1Name) {
       item.rater1Name = master.rater1Name;
     }
